@@ -1589,6 +1589,11 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
     }
 
     private void validateIops(Long minIops, Long maxIops, Storage.StoragePoolType poolType) {
+        // Validate the sign on the values as provided, before any pool-specific override below
+        if ((minIops != null && minIops < 0) || (maxIops != null && maxIops < 0)) {
+            throw new InvalidParameterValueException("The 'miniops' and 'maxiops' parameters must not be negative.");
+        }
+
         if (poolType == Storage.StoragePoolType.PowerFlex) {
             // PowerFlex takes iopsLimit as input, skip minIops validation
             minIops = (maxIops != null) ? Long.valueOf(0) : null;
