@@ -1465,16 +1465,21 @@ class OntapPrimaryDatastoreDriverTest {
     }
 
     @Test
-    void testCreateAsync_TemplateWithNFS_IsMetadataOnly() {
+    void testCreateAsync_TemplateWithNFS_RecordsVirtualSize() {
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
 
         when(dataStore.getId()).thenReturn(1L);
         when(dataStore.getName()).thenReturn("ontap-pool");
         when(templateInfo.getType()).thenReturn(TEMPLATE);
+        when(templateInfo.getId()).thenReturn(50L);
         when(templateInfo.getUuid()).thenReturn("template-uuid");
+        when(templateInfo.getSize()).thenReturn(3758096384L);
 
         when(storagePoolDao.findById(1L)).thenReturn(storagePool);
+        when(storagePool.getId()).thenReturn(1L);
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
+        when(vmTemplatePoolDao.findByPoolTemplate(1L, 50L, null)).thenReturn(templatePoolRef);
+        when(templatePoolRef.getId()).thenReturn(7L);
 
         try (MockedStatic<OntapStorageUtils> utilityMock = mockStatic(OntapStorageUtils.class, CALLS_REAL_METHODS)) {
             utilityMock.when(() -> OntapStorageUtils.getStrategyByStoragePoolDetails(any())).thenReturn(nasStrategy);
@@ -1485,7 +1490,9 @@ class OntapPrimaryDatastoreDriverTest {
             ArgumentCaptor<CreateCmdResult> resultCaptor = ArgumentCaptor.forClass(CreateCmdResult.class);
             verify(createCallback).complete(resultCaptor.capture());
             assertTrue(resultCaptor.getValue().isSuccess());
-            verify(vmTemplatePoolDao, never()).update(any(Long.class), any(VMTemplateStoragePoolVO.class));
+            verify(templatePoolRef).setTemplateSize(3758096384L);
+            verify(templatePoolRef, never()).setLocalDownloadPath(any());
+            verify(vmTemplatePoolDao).update(7L, templatePoolRef);
         }
     }
 
@@ -1538,6 +1545,7 @@ class OntapPrimaryDatastoreDriverTest {
             driver.createAsync(dataStore, volumeInfo, createCallback);
 
             verify(sanStrategy).resizeCloudStackVolume(eq(cloned), eq(21474836480L));
+            assertEquals(5368709120L, cloned.getCurrentSize());
         }
     }
 
@@ -1722,6 +1730,7 @@ class OntapPrimaryDatastoreDriverTest {
             driver.createAsync(dataStore, volumeInfo, createCallback);
 
             verify(sanStrategy).resizeCloudStackVolume(eq(cloned), eq(21474836480L));
+            assertEquals(5368709120L, cloned.getCurrentSize());
         }
     }
 
@@ -1923,6 +1932,7 @@ class OntapPrimaryDatastoreDriverTest {
             driver.createAsync(dataStore, volumeInfo, createCallback);
 
             verify(nasStrategy).resizeCloudStackVolume(eq(cloned), eq(21474836480L));
+            assertEquals(5368709120L, cloned.getCurrentSize());
             verify(sanStrategy, never()).cloneCloudStackVolume(any());
         }
     }
@@ -6273,7 +6283,7 @@ class OntapPrimaryDatastoreDriverTest {
         }
 
         @Test
-        void createNfsTemplateCacheReturnsTemplateUuidAndLeavesSpoolRefUntouched() {
+        void createNfsTemplateCacheRecordsVirtualSizeAndReturnsTemplateUuid() {
             givenNfs();
             when(nasStrategy.createTemplateCache(any(), any(), anyMap(), anyLong())).thenReturn(new CloudStackVolume());
 
@@ -6281,7 +6291,9 @@ class OntapPrimaryDatastoreDriverTest {
 
             assertTrue(result.isSuccess());
             assertEquals("template-uuid", result.getPath());
-            verify(vmTemplatePoolDao, never()).update(anyLong(), any(VMTemplateStoragePoolVO.class));
+            verify(templatePoolRef).setTemplateSize(4096L);
+            verify(templatePoolRef, never()).setLocalDownloadPath(any());
+            verify(vmTemplatePoolDao).update(900L, templatePoolRef);
         }
 
         @Test
@@ -6293,7 +6305,8 @@ class OntapPrimaryDatastoreDriverTest {
             assertTrue(result.isSuccess());
             assertEquals("template-uuid", result.getPath());
             verify(sanStrategy).createTemplateCache(eq(storagePool), eq(templateInfo), eq(poolDetails), eq(4096L));
-            verify(vmTemplatePoolDao, never()).update(anyLong(), any(VMTemplateStoragePoolVO.class));
+            verify(templatePoolRef).setTemplateSize(4096L);
+            verify(vmTemplatePoolDao).update(900L, templatePoolRef);
         }
 
         // ---------------------------------------------------------------- required template size
@@ -6361,6 +6374,7 @@ class OntapPrimaryDatastoreDriverTest {
             assertTrue(create(sanStrategy, volumeInfo).isSuccess());
 
             verify(sanStrategy).resizeCloudStackVolume(cloned, ONE_GB);
+            assertEquals(ONE_GB - 1, cloned.getCurrentSize());
         }
 
         @Test
@@ -6482,6 +6496,7 @@ class OntapPrimaryDatastoreDriverTest {
             givenCloneOfSnapshot("ISCSI", "/vol/flexvol/lun1", ONE_GB - 1);
             assertTrue(create(sanStrategy, volumeInfo).isSuccess());
             verify(sanStrategy).resizeCloudStackVolume(cloned, ONE_GB);
+            assertEquals(ONE_GB - 1, cloned.getCurrentSize());
         }
 
         @Test
