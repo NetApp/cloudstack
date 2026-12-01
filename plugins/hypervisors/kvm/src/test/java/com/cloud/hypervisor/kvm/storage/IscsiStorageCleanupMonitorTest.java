@@ -23,10 +23,14 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -58,6 +62,40 @@ public class IscsiStorageCleanupMonitorTest {
     @Rule
     public TemporaryFolder tempFolder = new TemporaryFolder();
 
+    private Method isIscsiDisk;
+    private Object monitor;
+
+    @Before
+    public void setUp() throws Exception {
+        IscsiStorageCleanupMonitor outer = new IscsiStorageCleanupMonitor();
+        Class<?> monitorClass = null;
+        for (Class<?> nested : IscsiStorageCleanupMonitor.class.getDeclaredClasses()) {
+            if ("Monitor".equals(nested.getSimpleName())) {
+                monitorClass = nested;
+                break;
+            }
+        }
+        if (monitorClass == null) {
+            throw new IllegalStateException("Monitor inner class not found");
+        }
+        Constructor<?> ctor = monitorClass.getDeclaredConstructor(IscsiStorageCleanupMonitor.class);
+        ctor.setAccessible(true);
+        monitor = ctor.newInstance(outer);
+        isIscsiDisk = monitorClass.getDeclaredMethod("isIscsiDisk", String.class);
+        isIscsiDisk.setAccessible(true);
+    }
+
+    private boolean invokeIsIscsiDisk(String path) throws Exception {
+        try {
+            return (boolean) isIscsiDisk.invoke(monitor, path);
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof Exception) {
+                throw (Exception) e.getCause();
+            }
+            throw e;
+        }
+    }
+
     // A representative path echoed from the field reproduction on cstack58. The IQN,
     // portal, SVM UUID, and LUN number are preserved verbatim so the test documents
     // the exact shape the monitor sees in production for ONTAP iSCSI.
@@ -71,9 +109,9 @@ public class IscsiStorageCleanupMonitorTest {
     // ----------------------------------------------------------------------------
 
     @Test
-    public void isIscsiDiskAcceptsWholeDiskByPathEntry() {
+    public void isIscsiDiskAcceptsWholeDiskByPathEntry() throws Exception {
         assertTrue("whole-disk iSCSI by-path must be accepted",
-                IscsiStorageCleanupMonitor.isIscsiDisk(ONTAP_WHOLE_DISK));
+                invokeIsIscsiDisk(ONTAP_WHOLE_DISK));
     }
 
     /**
@@ -85,54 +123,71 @@ public class IscsiStorageCleanupMonitorTest {
      * scan time prevents the entire class of regression.
      */
     @Test
-    public void isIscsiDiskRejectsPartitionByPathEntry() {
+    public void isIscsiDiskRejectsPartitionByPathEntry() throws Exception {
         assertFalse("partition by-path (-part1) must be rejected",
-                IscsiStorageCleanupMonitor.isIscsiDisk(ONTAP_PART1));
+                invokeIsIscsiDisk(ONTAP_PART1));
     }
 
     @Test
-    public void isIscsiDiskRejectsMultiDigitPartitionEntry() {
+    public void isIscsiDiskRejectsMultiDigitPartitionEntry() throws Exception {
         String part15 = ONTAP_WHOLE_DISK + "-part15";
         assertFalse("multi-digit partition suffix must still match REGEX_PART",
-                IscsiStorageCleanupMonitor.isIscsiDisk(part15));
+                invokeIsIscsiDisk(part15));
     }
 
     @Test
-    public void isIscsiDiskRejectsByIdPath() {
+    public void isIscsiDiskRejectsByIdPath() throws Exception {
         // VM XMLs for ONTAP use by-id form. They should never land in diskStatusMap
         // (keyed on by-path scans). The by-id match happens later via kernel-device
         // resolution, not raw path equality.
         assertFalse("by-id path is not a by-path scan entry",
-                IscsiStorageCleanupMonitor.isIscsiDisk(
+                invokeIsIscsiDisk(
                         "/dev/disk/by-id/wwn-0x600a098078304d35503f61316c425743"));
     }
 
     @Test
-    public void isIscsiDiskRejectsNonIscsiByPathEntry() {
+    public void isIscsiDiskRejectsNonIscsiByPathEntry() throws Exception {
         // A SATA disk also has a by-path entry; neither 'iscsi' nor 'iqn' appears in it.
         assertFalse("non-iscsi by-path (SATA) must be rejected",
-                IscsiStorageCleanupMonitor.isIscsiDisk("/dev/disk/by-path/pci-0000:00:1f.2-ata-1"));
+                invokeIsIscsiDisk("/dev/disk/by-path/pci-0000:00:1f.2-ata-1"));
     }
 
     @Test
-    public void isIscsiDiskRejectsPathWithoutIqnSubstring() {
+    public void isIscsiDiskRejectsPathWithoutIqnSubstring() throws Exception {
         // Hypothetical malformed entry that contains 'iscsi' but no 'iqn'.
         assertFalse("iscsi path without iqn must be rejected",
-                IscsiStorageCleanupMonitor.isIscsiDisk(
+                invokeIsIscsiDisk(
                         "/dev/disk/by-path/ip-10.196.34.138:3260-iscsi-lun-0"));
     }
 
     @Test
-    public void isIscsiDiskRejectsNull() {
+    public void isIscsiDiskRejectsNull() throws Exception {
         assertFalse("null must be rejected (defensive)",
-                IscsiStorageCleanupMonitor.isIscsiDisk(null));
+                invokeIsIscsiDisk(null));
     }
 
     @Test
-    public void isIscsiDiskRejectsPathOutsideByPathPrefix() {
+    public void isIscsiDiskRejectsEmptyString() throws Exception {
+        assertFalse("empty path must be rejected", invokeIsIscsiDisk(""));
+    }
+
+    /**
+     * {@code REGEX_PART} is end-anchored. A path that merely contains the token
+     * {@code part} followed by digits, but does not end in {@code -partN}, is still
+     * a whole-disk entry and must be kept.
+     */
+    @Test
+    public void isIscsiDiskAcceptsWholeDiskWhenPartTokenIsNotASuffix() throws Exception {
+        String path = "/dev/disk/by-path/ip-10.196.34.138:3260-iscsi-iqn.test:part2-lun-0";
+        assertTrue("part token that is not a suffix must not be treated as a partition",
+                invokeIsIscsiDisk(path));
+    }
+
+    @Test
+    public void isIscsiDiskRejectsPathOutsideByPathPrefix() throws Exception {
         // Even with iscsi/iqn substrings present, only /dev/disk/by-path/... is in scope.
         assertFalse("paths outside /dev/disk/by-path must be rejected",
-                IscsiStorageCleanupMonitor.isIscsiDisk(
+                invokeIsIscsiDisk(
                         "/tmp/by-path/ip-10.196.34.138:3260-iscsi-iqn.test:vol-lun-0"));
     }
 
@@ -142,7 +197,7 @@ public class IscsiStorageCleanupMonitorTest {
      * The 6 partition entries are what triggered the bug before the fix.
      */
     @Test
-    public void scanFilterSelectsOnlyWholeDiskEntriesForOntapRepro() {
+    public void scanFilterSelectsOnlyWholeDiskEntriesForOntapRepro() throws Exception {
         String[] scanned = new String[12];
         for (int lun = 0; lun < 6; lun++) {
             String base = "/dev/disk/by-path/ip-10.196.34.138:3260-iscsi-iqn.1992-08.com.netapp:sn.6dedd379dd0411f18be4005056bd8428:vs.3-lun-" + lun;
@@ -153,7 +208,7 @@ public class IscsiStorageCleanupMonitorTest {
         int accepted = 0;
         int rejected = 0;
         for (String path : scanned) {
-            if (IscsiStorageCleanupMonitor.isIscsiDisk(path)) {
+            if (invokeIsIscsiDisk(path)) {
                 accepted++;
                 assertFalse("accepted entries must not look like partitions: " + path,
                         path.matches(IscsiStorageCleanupMonitor.REGEX_PART));

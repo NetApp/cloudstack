@@ -59,22 +59,6 @@ public class IscsiStorageCleanupMonitor implements Runnable{
     }
 
     /**
-     * True if {@code path} is an iSCSI by-path symlink for a whole LUN (not a partition entry).
-     * udev creates a sibling {@code -partN} by-path entry for every partition on a LUN; because
-     * {@code iscsiadm --logout} is session-scoped, acting on a partition entry would tear down
-     * the whole LUN's session. The monitor must operate only on whole-disk entries.
-     *
-     * Visible for testing.
-     */
-    static boolean isIscsiDisk(String path) {
-        return path != null
-                && path.startsWith(ISCSI_PATH_PREFIX)
-                && path.contains(KEYWORD_ISCSI)
-                && path.contains(KEYWORD_IQN)
-                && !path.matches(REGEX_PART);
-    }
-
-    /**
      * Resolves a {@code /dev/disk/by-*} symlink (or any path under {@code /dev}) to its
      * underlying kernel device absolute path (e.g. {@code /dev/sdb}). Returns {@code null}
      * when the input is null, the symlink is dangling, the file is missing, or the real
@@ -151,13 +135,27 @@ public class IscsiStorageCleanupMonitor implements Runnable{
         }
 
         /**
+         * True if {@code path} is an iSCSI by-path symlink for a whole LUN (not a partition entry).
+         * udev creates a sibling {@code -partN} by-path entry for every partition on a LUN; because
+         * {@code iscsiadm --logout} is session-scoped, acting on a partition entry would tear down
+         * the whole LUN's session. The monitor must operate only on whole-disk entries.
+         */
+        private boolean isIscsiDisk(String path) {
+            return path != null
+                    && path.startsWith(ISCSI_PATH_PREFIX)
+                    && path.contains(KEYWORD_ISCSI)
+                    && path.contains(KEYWORD_IQN)
+                    && !path.matches(REGEX_PART);
+        }
+
+        /**
          * for each volume if the volume is path is of type iscsi, add to diskstatusmap and set status to false.
          * @param iscsiVolumes
          */
         private void initializeDiskStatusMap(File[] iscsiVolumes){
             diskStatusMap.clear();
             for( File v : iscsiVolumes) {
-                if (IscsiStorageCleanupMonitor.isIscsiDisk(v.getAbsolutePath())) {
+                if (isIscsiDisk(v.getAbsolutePath())) {
                     logger.debug("found iscsi disk by cleanup thread, marking inactive: " + v.getAbsolutePath());
                     diskStatusMap.put(v.getAbsolutePath(), false);
                 }
