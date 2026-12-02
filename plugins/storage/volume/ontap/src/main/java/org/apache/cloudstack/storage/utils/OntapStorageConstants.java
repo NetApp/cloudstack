@@ -126,6 +126,8 @@ public class OntapStorageConstants {
     public static final String LUN_DOT_NAME = "lun.name";
     public static final String IQN = "iqn";
     public static final String LUN_DOT_UUID = "lun.uuid";
+    /** Volume detail set on an offline migration destination while the strategy holds host access to it. */
+    public static final String MIGRATION_DESTINATION = "ontap.migration.destination";
     public static final String LUN_DOT_SERIAL_NUMBER = "lun.serial_number";
     public static final String QOS_POLICY_UUID = "qosPolicyUuid";
     public static final String IS_AFF = "isAFF";
@@ -170,10 +172,11 @@ public class OntapStorageConstants {
     public static final int ONTAP_SNAPSHOT_DELETE_JOB_MAX_RETRIES = 30;
     public static final int ONTAP_SNAPSHOT_DELETE_JOB_POLL_INTERVAL_MS = 2000;
     /** Retry settings for FlexVolume create/resize/delete job polling. */
-    public static final int ONTAP_VOLUME_JOB_MAX_RETRIES = 10;
-    public static final int ONTAP_VOLUME_JOB_POLL_INTERVAL_MS = 1000;
     public static final int ONTAP_FLEXVOL_JOB_POLL_INTERVAL_MS = 2000;
     public static final int ONTAP_FLEXVOL_RESOLVE_MAX_RETRIES = 30;
+    /** GET-by-UUID retries after LUN clone response. */
+    public static final int ONTAP_LUN_CLONE_GET_MAX_RETRIES = 10;
+    public static final int ONTAP_LUN_CLONE_GET_POLL_INTERVAL_MS = 2000;
 
     /** vm_snapshot_details key for ONTAP FlexVolume-level VM snapshots. */
     public static final String ONTAP_FLEXVOL_SNAPSHOT = "ontapFlexVolSnapshot";

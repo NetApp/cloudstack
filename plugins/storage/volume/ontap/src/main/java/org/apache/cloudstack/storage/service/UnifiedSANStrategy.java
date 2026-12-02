@@ -20,12 +20,14 @@
 package org.apache.cloudstack.storage.service;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import javax.inject.Inject;
 
 import org.apache.cloudstack.engine.subsystem.api.storage.TemplateInfo;
+import org.apache.cloudstack.engine.subsystem.api.storage.VolumeInfo;
 import org.apache.cloudstack.storage.datastore.db.StoragePoolDetailsDao;
 import org.apache.cloudstack.storage.datastore.db.StoragePoolVO;
 import org.apache.cloudstack.storage.feign.model.CliSnapshotRestoreRequest;
@@ -49,6 +51,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.cloud.exception.InvalidParameterValueException;
 import com.cloud.host.HostVO;
 import com.cloud.storage.VolumeDetailVO;
 import com.cloud.storage.dao.VolumeDetailsDao;
@@ -59,6 +62,12 @@ import feign.FeignException;
 public class UnifiedSANStrategy extends SANStrategy {
 
     private static final Logger logger = LogManager.getLogger(UnifiedSANStrategy.class);
+    private static final int LUN_COPY_POLL_INTERVAL_MS = 2000;
+    private static final Map<String, Object> LUN_COPY_STATUS_QUERY = Map.of("fields", "copy,name,uuid");
+    private static final String LUN_COPY_ALREADY_EXISTS_ERROR_CODE = "7018919";
+    private static final String LUN_COPY_SOURCE_BUSY_ERROR_CODE = "5375060";
+    // How long ONTAP may keep returning 404 or no copy object for the new LUN before the copy fails. Package-private so tests can shorten it.
+    long lunCopyStatusGraceMs = 60_000L;
     @Inject
     private StoragePoolDetailsDao storagePoolDetailsDao;
     @Inject
@@ -252,6 +261,9 @@ public class UnifiedSANStrategy extends SANStrategy {
      *
      * <p>The resulting LUN shares blocks with its source and is created in constant time.
      * It is a sis-clone, so it stays readable after the source LUN is deleted.</p>
+     *
+     * <p>The create response includes the LUN uuid. That uuid is confirmed with repeated
+     * {@code GET /api/storage/luns?uuid=} calls until the response contains a record.</p>
      */
     @Override
     public CloudStackVolume cloneCloudStackVolume(CloudStackVolume cloudstackVolume) {
@@ -268,14 +280,18 @@ public class UnifiedSANStrategy extends SANStrategy {
                 lunRequest.getName(),
                 lunRequest.getClone().getSource().getName(),
                 lunRequest.getClone().getSource().getUuid());
+        String lunUuid = null;
         try {
             String authHeader = OntapStorageUtils.generateAuthHeader(storage.getUsername(), storage.getPassword());
             OntapResponse<Lun> clonedLun = sanFeignClient.createLun(authHeader, true, lunRequest);
-            if (clonedLun == null || CollectionUtils.isEmpty(clonedLun.getRecords())) {
+            if (clonedLun == null || CollectionUtils.isEmpty(clonedLun.getRecords())
+                    || clonedLun.getRecords().get(0) == null
+                    || StringUtils.isBlank(clonedLun.getRecords().get(0).getUuid())) {
                 logger.error("cloneCloudStackVolume: LUN clone returned no records for Lun {}", lunRequest.getName());
                 throw new CloudRuntimeException("Failed to clone Lun: " + lunRequest.getName());
             }
-            Lun lun = clonedLun.getRecords().get(0);
+            lunUuid = clonedLun.getRecords().get(0).getUuid();
+            Lun lun = getLunByUuidUntilVisible(authHeader, lunUuid, lunRequest.getName());
             validateCreatedLun(lun, lunRequest.getName(), "cloneCloudStackVolume");
             logger.debug("cloneCloudStackVolume: LUN cloned successfully. Lun: {}", lun);
 
@@ -284,15 +300,273 @@ public class UnifiedSANStrategy extends SANStrategy {
             clonedCloudStackVolume.setVolumeInfo(cloudstackVolume.getVolumeInfo());
             return clonedCloudStackVolume;
         } catch (FeignException e) {
+            bestEffortDeleteClonedLun(lunUuid, lunRequest.getName());
             logger.error("FeignException occurred while cloning LUN: {}, Status: {}, Exception: {}",
                     lunRequest.getName(), e.status(), e.getMessage());
             throw new CloudRuntimeException("Failed to clone Lun: " + e.getMessage());
         } catch (CloudRuntimeException e) {
+            bestEffortDeleteClonedLun(lunUuid, lunRequest.getName());
             throw e;
         } catch (Exception e) {
+            bestEffortDeleteClonedLun(lunUuid, lunRequest.getName());
             logger.error("Exception occurred while cloning LUN: {}, Exception: {}", lunRequest.getName(), e.getMessage());
             throw new CloudRuntimeException("Failed to clone Lun: " + e.getMessage());
         }
+    }
+
+    /**
+     * Copies a LUN onto another FlexVol with ONTAP's {@code copy.source} form of LUN create.
+     *
+     * <p>Unlike {@code clone.source}, this is a full independent copy and can cross FlexVols on the
+     * same SVM. The create call returns before the copy finishes, so this waits for progress.
+     * Create retries and status polling share one deadline of {@code timeoutSeconds}.</p>
+     */
+    @Override
+    public CloudStackVolume copyCloudStackVolume(VolumeInfo srcVolumeInfo, VolumeInfo destVolumeInfo,
+            StoragePoolVO destStoragePool, Map<String, String> destDetails, int timeoutSeconds) {
+        CloudStackVolume request = buildLunCopyRequest(srcVolumeInfo, destVolumeInfo, destStoragePool, destDetails);
+        Lun lunRequest = request.getLun();
+        String authHeader = OntapStorageUtils.generateAuthHeader(storage.getUsername(), storage.getPassword());
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutSeconds) * 1000L;
+        Lun copiedLun = null;
+        try {
+            OntapResponse<Lun> copiedLunResponse = createLunCopyWithRetry(authHeader, lunRequest, deadline);
+            if (copiedLunResponse == null || CollectionUtils.isEmpty(copiedLunResponse.getRecords())) {
+                throw new CloudRuntimeException("Failed to copy Lun: " + lunRequest.getName());
+            }
+
+            copiedLun = copiedLunResponse.getRecords().get(0);
+            validateCreatedLun(copiedLun, lunRequest.getName(), "copyCloudStackVolume");
+            waitForLunCopy(authHeader, copiedLun.getUuid(), deadline);
+
+            CloudStackVolume copiedCloudStackVolume = new CloudStackVolume();
+            copiedCloudStackVolume.setLun(copiedLun);
+            return copiedCloudStackVolume;
+        } catch (FeignException e) {
+            bestEffortDeleteCopiedLun(copiedLun);
+            throw new CloudRuntimeException("Failed to copy Lun: " + e.getMessage(), e);
+        } catch (CloudRuntimeException e) {
+            bestEffortDeleteCopiedLun(copiedLun);
+            throw e;
+        }
+    }
+
+    private CloudStackVolume buildLunCopyRequest(VolumeInfo srcVolumeInfo, VolumeInfo destVolumeInfo,
+            StoragePoolVO destStoragePool, Map<String, String> destDetails) {
+        VolumeDetailVO srcLunUuid = volumeDetailsDao.findDetail(srcVolumeInfo.getId(), OntapStorageConstants.LUN_DOT_UUID);
+        VolumeDetailVO srcLunName = volumeDetailsDao.findDetail(srcVolumeInfo.getId(), OntapStorageConstants.LUN_DOT_NAME);
+        if (srcLunUuid == null || StringUtils.isBlank(srcLunUuid.getValue())) {
+            throw new CloudRuntimeException("Source volume [" + srcVolumeInfo.getId() + "] has no ONTAP LUN UUID");
+        }
+
+        String destLunName = destVolumeInfo.getName().replace(OntapStorageConstants.HYPHEN, OntapStorageConstants.UNDERSCORE);
+        if (!OntapStorageUtils.isValidName(destLunName)) {
+            throw new InvalidParameterValueException("Invalid dataObject name [" + destLunName
+                    + "]. It must start with a letter and can only contain letters, digits, and underscores, and be up to 200 characters long.");
+        }
+
+        Lun.Source source = new Lun.Source();
+        source.setUuid(srcLunUuid.getValue());
+        if (srcLunName != null) {
+            source.setName(srcLunName.getValue());
+        }
+        Lun.Copy copy = new Lun.Copy();
+        copy.setSource(source);
+
+        Svm svm = new Svm();
+        svm.setName(destDetails.get(OntapStorageConstants.SVM_NAME));
+        Lun lun = new Lun();
+        lun.setSvm(svm);
+        lun.setName(OntapStorageUtils.getLunName(destStoragePool.getName(), destLunName));
+        lun.setCopy(copy);
+        // ONTAP rejects qos_policy.name on a copy.source create. The driver patches the
+        // policy onto the new LUN after this copy returns.
+
+        CloudStackVolume request = new CloudStackVolume();
+        request.setLun(lun);
+        return request;
+    }
+
+    private OntapResponse<Lun> createLunCopyWithRetry(String authHeader, Lun lunRequest, long deadline) {
+        boolean sourceBusyObserved = false;
+        while (true) {
+            try {
+                return sanFeignClient.createLun(authHeader, true, lunRequest);
+            } catch (FeignException e) {
+                if (sourceBusyObserved && isLunCopyAlreadyExists(e)) {
+                    OntapResponse<Lun> existingCopy = findLunByName(authHeader, lunRequest);
+                    if (existingCopy != null) {
+                        logger.info("ONTAP copy for destination LUN [{}] was already started; resuming it", lunRequest.getName());
+                        return existingCopy;
+                    }
+                } else if (!isLunCopySourceBusy(e)) {
+                    throw e;
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    throw e;
+                }
+                sourceBusyObserved = true;
+                logger.warn("ONTAP source LUN for [{}] is still settling from a previous copy; retrying", lunRequest.getName());
+                sleepForLunCopyRetry(lunRequest.getName(), deadline);
+            }
+        }
+    }
+
+    private boolean isLunCopySourceBusy(FeignException exception) {
+        return exception.status() == 500 && exception.contentUTF8().contains(LUN_COPY_SOURCE_BUSY_ERROR_CODE);
+    }
+
+    private boolean isLunCopyAlreadyExists(FeignException exception) {
+        return exception.status() == 409 && exception.contentUTF8().contains(LUN_COPY_ALREADY_EXISTS_ERROR_CODE);
+    }
+
+    private OntapResponse<Lun> findLunByName(String authHeader, Lun lunRequest) {
+        String svmName = lunRequest.getSvm() != null ? lunRequest.getSvm().getName() : storage.getSvmName();
+        Map<String, Object> queryParams = Map.of(
+                OntapStorageConstants.SVM_DOT_NAME, svmName,
+                OntapStorageConstants.NAME, lunRequest.getName());
+        OntapResponse<Lun> response = sanFeignClient.getLunResponse(authHeader, queryParams);
+        return response != null && !CollectionUtils.isEmpty(response.getRecords()) ? response : null;
+    }
+
+    private void sleepForLunCopyRetry(String lunName, long deadline) {
+        try {
+            Thread.sleep(Math.min(LUN_COPY_POLL_INTERVAL_MS, Math.max(1, deadline - System.currentTimeMillis())));
+        } catch (InterruptedException interruptedException) {
+            Thread.currentThread().interrupt();
+            throw new CloudRuntimeException("Interrupted while retrying ONTAP LUN copy for [" + lunName + "]", interruptedException);
+        }
+    }
+
+    private void bestEffortDeleteCopiedLun(Lun copiedLun) {
+        if (copiedLun == null || copiedLun.getUuid() == null) {
+            return;
+        }
+        try {
+            CloudStackVolume copiedVolume = new CloudStackVolume();
+            copiedVolume.setLun(copiedLun);
+            deleteCloudStackVolume(copiedVolume);
+        } catch (Exception e) {
+            logger.warn("Failed to clean up partial copied Lun [{}]: {}", copiedLun.getUuid(), e.getMessage());
+        }
+    }
+
+    protected void waitForLunCopy(String authHeader, String lunUuid, long deadline) {
+        long startTime = System.currentTimeMillis();
+        while (true) {
+            Lun lun = null;
+            FeignException notFoundException = null;
+            try {
+                lun = sanFeignClient.getLunByUUID(authHeader, lunUuid, LUN_COPY_STATUS_QUERY);
+            } catch (FeignException e) {
+                if (e.status() != 404) {
+                    throw e;
+                }
+                notFoundException = e;
+            }
+            if (lun == null && notFoundException == null) {
+                throw new CloudRuntimeException("Unable to retrieve ONTAP LUN copy status for Lun [" + lunUuid + "]");
+            }
+            // ONTAP may take a while to expose a new LUN or its copy details. Tolerate that for a limited time.
+            if (lun == null || lun.getCopy() == null) {
+                if (System.currentTimeMillis() - startTime >= lunCopyStatusGraceMs) {
+                    throw new CloudRuntimeException("ONTAP did not return copy details for Lun [" + lunUuid + "] within "
+                            + (lunCopyStatusGraceMs / 1000) + "s", notFoundException);
+                }
+                logger.warn("ONTAP has not returned copy details for Lun [{}] yet, will retry", lunUuid);
+            }
+            Lun.Source source = lun != null && lun.getCopy() != null ? lun.getCopy().getSource() : null;
+            Lun.Progress progress = source != null ? source.getProgress() : null;
+            // A missing progress object means ONTAP has not reported the copy yet. Keep waiting.
+            if (progress != null && Integer.valueOf(100).equals(progress.getPercentComplete())) {
+                return;
+            }
+            if (progress != null && ("failed".equalsIgnoreCase(progress.getState()) || "failure".equalsIgnoreCase(progress.getState())
+                    || "error".equalsIgnoreCase(progress.getState()))) {
+                throw new CloudRuntimeException("ONTAP LUN copy failed for Lun [" + lunUuid + "]");
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                throw new CloudRuntimeException("Timed out waiting for ONTAP LUN copy for Lun [" + lunUuid + "]");
+            }
+            try {
+                Thread.sleep(Math.min(LUN_COPY_POLL_INTERVAL_MS, Math.max(1, deadline - System.currentTimeMillis())));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CloudRuntimeException("Interrupted while waiting for ONTAP LUN copy for Lun [" + lunUuid + "]", e);
+            }
+        }
+    }
+
+    /**
+     * Removes a clone that was created but could not be confirmed.
+     *
+     * <p>The LUN is already on ONTAP once create returns a uuid. Leaving it in place makes the
+     * next clone of the same name fail as a duplicate.</p>
+     */
+    private void bestEffortDeleteClonedLun(String lunUuid, String lunName) {
+        if (StringUtils.isBlank(lunUuid)) {
+            return;
+        }
+        try {
+            Lun lun = new Lun();
+            lun.setUuid(lunUuid);
+            lun.setName(lunName);
+            CloudStackVolume deleteRequest = new CloudStackVolume();
+            deleteRequest.setLun(lun);
+            deleteCloudStackVolume(deleteRequest);
+            logger.info("bestEffortDeleteClonedLun: Removed leftover cloned LUN [{}] uuid [{}]",
+                    lunName, lunUuid);
+        } catch (Exception cleanupEx) {
+            logger.warn("bestEffortDeleteClonedLun: Failed to remove leftover cloned LUN [{}] uuid [{}]: {}",
+                    lunName, lunUuid, cleanupEx.getMessage());
+        }
+    }
+
+    /**
+     * Confirms a clone uuid from the collection GET record.
+     *
+     * <p>{@code GET /api/storage/luns?uuid=} returns no records until the clone is visible.
+     * Empty responses and 404s are retried. Any other GET failure is returned to the caller.</p>
+     */
+    private Lun getLunByUuidUntilVisible(String authHeader, String lunUuid, String lunName) {
+        Map<String, Object> queryParams = Map.of(OntapStorageConstants.UUID, lunUuid);
+        for (int attempt = 1; attempt <= OntapStorageConstants.ONTAP_LUN_CLONE_GET_MAX_RETRIES; attempt++) {
+            try {
+                OntapResponse<Lun> lunResponse = sanFeignClient.getLunResponse(authHeader, queryParams);
+                if (lunResponse != null && !CollectionUtils.isEmpty(lunResponse.getRecords())
+                        && lunResponse.getRecords().get(0) != null) {
+                    Lun lun = lunResponse.getRecords().get(0);
+                    if (StringUtils.isBlank(lun.getUuid())) {
+                        lun.setUuid(lunUuid);
+                    }
+                    if (lun.getName() == null) {
+                        lun.setName(lunName);
+                    }
+                    logger.debug("cloneCloudStackVolume: LUN uuid [{}] is visible on attempt {}/{}",
+                            lunUuid, attempt, OntapStorageConstants.ONTAP_LUN_CLONE_GET_MAX_RETRIES);
+                    return lun;
+                }
+                logger.info("cloneCloudStackVolume: LUN uuid [{}] is not visible yet (attempt {}/{})",
+                        lunUuid, attempt, OntapStorageConstants.ONTAP_LUN_CLONE_GET_MAX_RETRIES);
+            } catch (FeignException e) {
+                if (e.status() != 404) {
+                    logger.error("cloneCloudStackVolume: GET LUN uuid [{}] failed, Status: {}, Exception: {}",
+                            lunUuid, e.status(), e.getMessage());
+                    throw new CloudRuntimeException("Failed to fetch cloned Lun: " + e.getMessage());
+                }
+                logger.info("cloneCloudStackVolume: GET LUN uuid [{}] returned 404 (attempt {}/{})",
+                        lunUuid, attempt, OntapStorageConstants.ONTAP_LUN_CLONE_GET_MAX_RETRIES);
+            }
+            if (attempt < OntapStorageConstants.ONTAP_LUN_CLONE_GET_MAX_RETRIES) {
+                try {
+                    Thread.sleep(OntapStorageConstants.ONTAP_LUN_CLONE_GET_POLL_INTERVAL_MS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new CloudRuntimeException("Interrupted while waiting for cloned Lun " + lunName, interrupted);
+                }
+            }
+        }
+        throw new CloudRuntimeException("Failed to read cloned Lun " + lunName);
     }
 
     /**
@@ -503,7 +777,19 @@ public class UnifiedSANStrategy extends SANStrategy {
             } catch (FeignException feignEx) {
                 if (feignEx.status() == 409) {
                     logger.warn("createAccessGroup: Igroup with name {} already exists (status 409). Fetching existing Igroup.", igroupName);
-                    // TODO: Currently we aren't doing anything with the returned AccessGroup object, so, haven't added code here to fetch the existing Igroup and set it in AccessGroup.
+                    String lookupAuth = OntapStorageUtils.generateAuthHeader(storage.getUsername(), storage.getPassword());
+                    Map<String, Object> igroupParams = Map.of(
+                            OntapStorageConstants.SVM_DOT_NAME, svmName,
+                            OntapStorageConstants.NAME, igroupName);
+                    OntapResponse<Igroup> existing = sanFeignClient.getIgroupResponse(lookupAuth, igroupParams);
+                    if (existing == null || existing.getRecords() == null || existing.getRecords().isEmpty()) {
+                        String ontapError = feignEx.contentUTF8();
+                        if (StringUtils.isBlank(ontapError)) {
+                            ontapError = feignEx.getMessage();
+                        }
+                        throw new CloudRuntimeException("Igroup [" + igroupName + "] already exists but was not returned: " + ontapError, feignEx);
+                    }
+                    createdAccessGroup.setIgroup(existing.getRecords().get(0));
                     return createdAccessGroup;
                 }
                 logger.error("createAccessGroup: FeignException during Igroup creation: Status: {}, Exception: {}", feignEx.status(), feignEx.getMessage(), feignEx);
@@ -683,7 +969,8 @@ public class UnifiedSANStrategy extends SANStrategy {
             igroup.setName(igroupName);
             lunMapRequest.setIgroup(igroup);
             try {
-                sanFeignClient.createLunMap(authHeader, true, lunMapRequest);
+                // return_records is false. The host path comes from the LUN serial number, not this response.
+                sanFeignClient.createLunMap(authHeader, false, lunMapRequest);
             } catch (Exception feignEx) {
                 String errMsg = feignEx.getMessage();
                 if (errMsg != null && errMsg.contains(("LUN already mapped to this group"))) {
@@ -693,29 +980,8 @@ public class UnifiedSANStrategy extends SANStrategy {
                     throw feignEx;
                 }
             }
-            // Get the LunMap poolDetails
-            OntapResponse<LunMap> lunMapResponse = null;
-            try {
-                lunMapResponse = sanFeignClient.getLunMapResponse(authHeader,
-                        Map.of(
-                                OntapStorageConstants.SVM_DOT_NAME, svmName,
-                                OntapStorageConstants.LUN_DOT_NAME, lunName,
-                                OntapStorageConstants.IGROUP_DOT_NAME, igroupName,
-                                OntapStorageConstants.FIELDS, OntapStorageConstants.LOGICAL_UNIT_NUMBER
-                        ));
-                if(lunMapResponse != null && lunMapResponse.getRecords() != null && !lunMapResponse.getRecords().isEmpty()
-                         && lunMapResponse.getRecords().get(0).getLogicalUnitNumber() != null) {
-                    lunNumber =  lunMapResponse.getRecords().get(0).getLogicalUnitNumber().toString();
-
-                } else {
-                    logger.error("enableLogicalAccess: Failed to fetch LunMap poolDetails for Lun: {} and igroup: {}. LunMap response is null or empty.", lunName, igroupName);
-                    throw new CloudRuntimeException("Failed to fetch LunMap poolDetails for Lun: " + lunName + " and igroup: " + igroupName);
-                }
-            } catch (Exception e) {
-                logger.error("enableLogicalAccess: Failed to fetch LunMap poolDetails for Lun: {} and igroup: {}, Exception: {}", lunName, igroupName, e);
-                throw new CloudRuntimeException("Failed to fetch LunMap poolDetails for Lun: " + lunName + " and igroup: " + igroupName);
-            }
-            logger.trace("enableLogicalAccess: LunMap created successfully, LunMap: {}", lunMapResponse.getRecords().get(0));
+            logger.trace("enableLogicalAccess: LunMap created for Lun: {} and igroup: {}", lunName, igroupName);
+            lunNumber = "";
         } catch (Exception e) {
             logger.error("Exception occurred while creating LunMap", e);
             throw new CloudRuntimeException("Failed to create LunMap: " + e.getMessage());
@@ -804,11 +1070,10 @@ public class UnifiedSANStrategy extends SANStrategy {
         }
 
         // Create if not exists
-        Map<String, String> enableMap = Map.of(
-                OntapStorageConstants.LUN_DOT_NAME, lunName,
-                OntapStorageConstants.SVM_DOT_NAME, svmName,
-                OntapStorageConstants.IGROUP_DOT_NAME, accessGroupName
-        );
+        Map<String, String> enableMap = new HashMap<>();
+        enableMap.put(OntapStorageConstants.LUN_DOT_NAME, lunName);
+        enableMap.put(OntapStorageConstants.SVM_DOT_NAME, svmName);
+        enableMap.put(OntapStorageConstants.IGROUP_DOT_NAME, accessGroupName);
         String response = enableLogicalAccess(enableMap);
         if (response == null ) {
             throw new CloudRuntimeException("Failed to map LUN [" + lunName + "] to iGroup [" + accessGroupName + "]");
@@ -816,6 +1081,7 @@ public class UnifiedSANStrategy extends SANStrategy {
         logger.trace("ensureLunMapped: Successfully mapped LUN [{}] to igroup [{}] with LUN number [{}]", lunName, accessGroupName, response);
         return response;
     }
+
     /**
      * Reverts a LUN to a snapshot using the ONTAP CLI-based snapshot file restore API.
      *
