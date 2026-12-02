@@ -50,7 +50,7 @@ test/integration/plugins/ontap/
 ├── README.md                     # This file
 │
 ├── helpers/
-│   ├── qos_offerings.py              # Shared QoS cases; both qos suites inherit them
+│   ├── qos_offerings.py              # Shared QoS fixtures and helpers (no test cases)
 │   └── ...                           # KVM host and template-cache helpers
 │
 ├── nfs3/
@@ -420,7 +420,7 @@ For the goal, dependencies, and exact success criteria of every individual test,
 
 `nfs3/qos/test_qos_offerings.py` and `iscsi/qos/test_qos_offerings.py` check that the IOPS on a CloudStack disk or compute offering end up as an ONTAP QoS policy on the right object: the NFS file or the iSCSI LUN. Each test creates its own offerings, creates a volume or VM, and asserts both sides: the volume's `miniops` / `maxiops` in CloudStack, and the policy name and throughput on the ONTAP object.
 
-The 29 cases live once in `helpers/qos_offerings.py`. Each protocol file is a small subclass that sets the protocol and pool URL scheme, so a change to a case applies to both suites. See Suites 13 and 14 in [TEST_CASES.md](TEST_CASES.md) for every case.
+Each protocol file holds its own 29 tagged `test_*` cases, like the pool and volume suites. The shared fixtures and helpers (pool setup, offering builders, ONTAP assertions, cleanup) live in `helpers/qos_offerings.py`; the protocol file sets the protocol and pool URL scheme. See Suites 13 and 14 in [TEST_CASES.md](TEST_CASES.md) for every case.
 
 | Area | Cases |
 | ------ | ------- |
@@ -434,12 +434,10 @@ The 29 cases live once in `helpers/qos_offerings.py`. Each protocol file is a sm
 The suite asks ONTAP which platform it is running on (`OntapRestClient.is_all_flash()`):
 
 - **AFF:** a minimum IOPS above 0 is applied. The test checks the policy `cs_<min>_to_<max>_iops_<svm>` on the object.
-- **FAS:** ONTAP supports only a maximum limit, so the plugin rejects a minimum above 0 before creating a policy. The same tests then expect `createVolume` to fail and expect no policy to be left behind.
-- The API error for that failure only says the volume create failed. The test finds the real reason in `vmops.log` on the management server.
+- **FAS:** ONTAP supports only a maximum limit, so the plugin rejects a minimum above 0 before creating a policy. The same tests then expect `createVolume` to fail with "Minimum IOPS must be 0 for FAS. Only a Maximum IOPS limit is supported", and expect no policy to be left behind.
 
 ### Extra requirements
 
-- **Management server SSH (FAS only):** the log check connects to `mgtSvr[0].mgtSvrIp` from `ontap.cfg`, using the username and password of the first host under `zones[0].pods[0].clusters[0].hosts[0]`. It needs `paramiko` from the venv. If it is missing or the login fails, the FAS cases fail.
 - **MySQL access:** the API rejects a disk offering with a minimum of 0, so for max-only offerings the test sets `min_iops` / `max_iops` in the `disk_offering` table afterwards. This uses the `dbSvr` entry in `ontap.cfg`.
 - **VM cases:** need a ready KVM template and a routing host in the cluster, plus a guest network in an advanced zone. Without them those cases skip.
 - **Pool IOPS capacity cases:** `test_16_reject_pool_iops_capacity` and `test_29_rejected_resize_keeps_original_qos` each create and delete a second pool with `capacityiops=100`. Both skip on FAS.
@@ -469,7 +467,6 @@ bash test/integration/plugins/ontap/run_tests.sh iscsi_qos
 | iSCSI `test_24` error 530 | KVM guest does not ACK SCSI hot-unplug | Detach of the data LUN from a running VM; see TEST_CASES.md Suite 10 `test_24_detach_volume_from_vm` |
 | ONTAP REST `401 Unauthorized` | Wrong credentials in `ontap.cfg` | Verify `username`/`password` under `ontap` section |
 | QoS suite on FAS: `createVolume` fails when a minimum IOPS is set | Expected: FAS supports only a maximum IOPS limit | None; the QoS cases assert this rejection on FAS and expect no policy left behind |
-| QoS FAS case fails with `NO_JAVA`, `NO_LOG`, or `ontap.cfg has no management server SSH login` | The test cannot read `vmops.log` on the management server | Check `mgtSvr[0].mgtSvrIp` and the first host's `username`/`password` in `ontap.cfg`, and that the venv has `paramiko` |
 | QoS VM cases skip with `No ready KVM template` / `Advanced zone has no guest network` | No ready template, routing host, or guest network for the QoS account | Run `setup_zone`, or wait for the template to download |
 | `ISCSI protocol is not enabled on SVM` / many pool tests EXCEPTION then FAIL | SVM iSCSI service off or no `data_iscsi` LIF | Enable iSCSI on the SVM and assign `default-data-iscsi` (or `default-data-blocks`) to at least one data LIF; `run_tests.sh` now fails this check before Marvin starts |
 | `No ready KVM user template available` | Template still downloading | Re-run `setup_zone` (step 12 waits for template readiness); or wait in CloudStack UI |
