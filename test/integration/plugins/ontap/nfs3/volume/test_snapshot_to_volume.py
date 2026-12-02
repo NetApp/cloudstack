@@ -823,4 +823,3 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
     def test_22_destroy_vm_and_cleanup(self):
         """Destroy the VMs, delete the data volume and the pool."""
         self.step_27_destroy_vm_and_cleanup()
-
