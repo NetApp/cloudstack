@@ -1364,7 +1364,7 @@ class OntapTestBase(cloudstackTestCase):
     # and can be briefly unreachable afterwards, which makes a VM start fail
     # with "Unable to apply dhcp entry on router". Every wait and retry below
     # is bounded so a genuine failure is reported, never waited out forever.
-    ROUTER_HEALTHY_TIMEOUT = 600   # seconds, per wait
+    ROUTER_HEALTHY_TIMEOUT = 180   # seconds, per wait
     ROUTER_POLL_INTERVAL = 10      # seconds
     VM_START_ATTEMPTS = 3          # total tries, including the first
     VM_START_RETRY_DELAY = 15      # seconds between tries
