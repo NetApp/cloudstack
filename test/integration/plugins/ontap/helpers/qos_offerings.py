@@ -44,14 +44,11 @@ from marvin.cloudstackAPI import (
     attachVolume as attachVolumeAPI,
     createServiceOffering as createServiceOfferingAPI,
     createStoragePool as createStoragePoolAPI,
-    createVolume as createVolumeAPI,
     deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyVolume as destroyVolumeAPI,
-    detachVolume as detachVolumeAPI,
     listServiceOfferings as listServiceOfferingsAPI,
     listVolumes as listVolumesAPI,
-    resizeVolume as resizeVolumeAPI,
 )
 from marvin.lib.base import DiskOffering, ServiceOffering, StoragePool
 from marvin.lib.common import list_storage_pools
@@ -107,8 +104,10 @@ class OntapQosOfferingsBase(OntapTestBase):
             proto_cfg.get("storagePoolTags", "ontap"),
             random.randint(0, 99999),
         )
+        cls.volume = None
+        cls.volume2 = None
         cls.extra_volumes = []
-        cls._qos_vms = []
+        cls.vm = None
         cls._account_spec = {
             "email": "ontap-qos@test.com",
             "firstname": "ONTAP",
@@ -173,12 +172,12 @@ class OntapQosOfferingsBase(OntapTestBase):
 
     @classmethod
     def tearDownClass(cls):
-        for vm in list(getattr(cls, "_qos_vms", []) or []):
-            cls.vm = vm
-            cls._destroy_vm_if_present()
-        cls._qos_vms = []
-        for volume in list(getattr(cls, "extra_volumes", []) or []):
+        cls._destroy_vm_if_present()
+        for volume in cls._all_tracked_volumes():
             cls._cleanup_tracked_volume(volume)
+        cls.volume = None
+        cls.volume2 = None
+        cls.extra_volumes = []
         # Unmount NFS before the base class deletes the FlexVol. A stale
         # mount makes KVMHAMonitor reboot the host.
         if cls.PROTOCOL == "NFS3":
@@ -194,23 +193,14 @@ class OntapQosOfferingsBase(OntapTestBase):
                     )
         super(OntapQosOfferingsBase, cls).tearDownClass()
 
-    def setUp(self):
-        self._volumes = []
-        self._vms = []
-
     def tearDown(self):
         cls = self.__class__
-        for vm in list(self._vms):
-            cls.vm = vm
-            cls._destroy_vm_if_present()
-            if vm in cls._qos_vms:
-                cls._qos_vms.remove(vm)
-        self._vms = []
-        for volume in list(self._volumes):
+        cls._destroy_vm_if_present()
+        for volume in cls._all_tracked_volumes():
             self._delete_volume(volume)
-            if volume in cls.extra_volumes:
-                cls.extra_volumes.remove(volume)
-        self._volumes = []
+        cls.volume = None
+        cls.volume2 = None
+        cls.extra_volumes = []
 
     # ------------------------------------------------------------------
     # Offerings
@@ -361,37 +351,61 @@ class OntapQosOfferingsBase(OntapTestBase):
     def _new_volume_name(self):
         return "%s%d" % (self._vol_name_prefix, random.randint(100000, 999999))
 
-    def _create_data_volume(self, offering, size=None, miniops=None,
-                            maxiops=None, name=None, pool=None):
-        pool = pool or self.__class__.pool
-        cmd = createVolumeAPI.createVolumeCmd()
-        cmd.name = name or self._new_volume_name()
-        cmd.diskofferingid = offering.id
-        cmd.zoneid = self.zone.id
-        cmd.account = self.account.name
-        cmd.domainid = self.domain.id
-        cmd.storageid = pool.id
-        if size is not None:
-            cmd.size = int(size)
-        if miniops is not None:
-            cmd.miniops = int(miniops)
-        if maxiops is not None:
-            cmd.maxiops = int(maxiops)
-        volume = self.apiClient.createVolume(cmd)
-        self._remember_volume(volume)
-        return volume
-
     def _remember_volume(self, volume):
+        """Store a volume in the slots the other suites already sweep.
+
+        The first volume uses ``volume``, the second uses ``volume2``, and
+        any further volume is appended to ``extra_volumes``.
+        """
+        cls = self.__class__
         volume_id = getattr(volume, "id", None)
-        if any(getattr(item, "id", None) == volume_id for item in self._volumes):
+        if volume_id is None or self._tracked_volume(volume_id) is not None:
             return
-        self._volumes.append(volume)
-        if not any(getattr(item, "id", None) == volume_id
-                   for item in self.__class__.extra_volumes):
-            self.__class__.extra_volumes.append(volume)
+        if cls.volume is None:
+            cls.volume = volume
+        elif cls.volume2 is None:
+            cls.volume2 = volume
+        else:
+            cls.extra_volumes.append(volume)
+
+    def _tracked_volume(self, volume_id):
+        cls = self.__class__
+        for volume in (cls.volume, cls.volume2):
+            if getattr(volume, "id", None) == volume_id:
+                return volume
+        for volume in cls.extra_volumes or []:
+            if getattr(volume, "id", None) == volume_id:
+                return volume
+        return None
+
+    def _forget_volume(self, volume):
+        """Clear the slot set by ``_remember_volume`` after the volume is gone."""
+        cls = self.__class__
+        volume_id = getattr(volume, "id", None)
+        if getattr(cls.volume, "id", None) == volume_id:
+            cls.volume = None
+        if getattr(cls.volume2, "id", None) == volume_id:
+            cls.volume2 = None
+        cls.extra_volumes = [
+            item for item in (cls.extra_volumes or [])
+            if getattr(item, "id", None) != volume_id
+        ]
 
     def _delete_volume(self, volume, pool=None):
         self.__class__._cleanup_tracked_volume(volume, pool=pool)
+        self._forget_volume(volume)
+
+    @classmethod
+    def _pool_holding(cls, volume, pool=None):
+        """The pool argument, or the tracked pool whose id matches the volume."""
+        if pool is not None:
+            return pool
+        storage_id = str(getattr(volume, "storageid", "") or "")
+        for candidate in (getattr(cls, "pool2", None), getattr(cls, "pool", None)):
+            if (candidate is not None and storage_id
+                    and storage_id == str(candidate.id)):
+                return candidate
+        return getattr(cls, "pool", None)
 
     @classmethod
     def _cleanup_tracked_volume(cls, volume, pool=None):
@@ -406,10 +420,11 @@ class OntapQosOfferingsBase(OntapTestBase):
             return
         if getattr(cls, "apiClient", None) is None:
             return
+        pool = cls._pool_holding(volume, pool)
         policy_name, lun_path, nfs_path = cls._ontap_volume_identity(
             volume, pool=pool
         )
-        cls._detach_tracked_volume(volume.id)
+        cls._detach_volume_if_attached(volume.id)
         try:
             cmd = deleteVolumeAPI.deleteVolumeCmd()
             cmd.id = volume.id
@@ -461,30 +476,6 @@ class OntapQosOfferingsBase(OntapTestBase):
         else:
             policy_name = policy or None
         return policy_name, lun_path, nfs_path
-
-    @classmethod
-    def _detach_tracked_volume(cls, volume_id):
-        """Class-level detach for tearDownClass; the base one needs an instance."""
-        try:
-            cmd = listVolumesAPI.listVolumesCmd()
-            cmd.id = volume_id
-            cmd.listall = True
-            listed = cls.apiClient.listVolumes(cmd) or []
-        except Exception as exc:
-            logger.warning(
-                "cleanup: could not list volume %s: %s", volume_id, exc
-            )
-            return
-        if not listed or not getattr(listed[0], "virtualmachineid", None):
-            return
-        try:
-            detach = detachVolumeAPI.detachVolumeCmd()
-            detach.id = volume_id
-            cls.apiClient.detachVolume(detach)
-        except Exception as exc:
-            logger.warning(
-                "cleanup: could not detach volume %s: %s", volume_id, exc
-            )
 
     @classmethod
     def _delete_ontap_volume_object(cls, lun_path, nfs_path, pool=None):
@@ -690,16 +681,16 @@ class OntapQosOfferingsBase(OntapTestBase):
         ONTAP has no policy for those IOPS.
         """
         if self.__class__.is_aff or int(miniops) <= 0:
-            volume = self._create_data_volume(
-                offering, size=size, miniops=custom_miniops,
-                maxiops=custom_maxiops,
+            volume = self._create_volume(
+                self.__class__.pool.id, offering=offering, size=size,
+                miniops=custom_miniops, maxiops=custom_maxiops,
             )
             self._assert_qos(volume, miniops, maxiops)
             return volume
         name = self._new_volume_name()
         with self.assertRaises(Exception) as caught:
-            self._create_data_volume(
-                offering, size=size, name=name,
+            self._create_volume(
+                self.__class__.pool.id, offering=offering, size=size, name=name,
                 miniops=custom_miniops, maxiops=custom_maxiops,
             )
         self.assertIn(FAS_MIN_IOPS, str(caught.exception))
@@ -742,8 +733,6 @@ class OntapQosOfferingsBase(OntapTestBase):
         finally:
             self.apiClient.connection.asyncTimeout = old_timeout
         self.assertIsNotNone(vm, "deployVirtualMachine returned no VM")
-        self._vms.append(vm)
-        self.__class__._qos_vms.append(vm)
         self.__class__.vm = vm
         return self._poll_vm_state(vm.id, "Running", timeout=1800, interval=5)
 
@@ -770,18 +759,6 @@ class OntapQosOfferingsBase(OntapTestBase):
             "volume %s did not attach to VM %s" % (volume.id, vm.id),
         )
         return self._get_cs_volume(volume.id)
-
-    def _resize(self, volume, offering):
-        """Move a volume onto another disk offering.
-
-        A fixed offering supplies its own size, so no size is sent; the API
-        rejects a size on a non-custom offering.
-        """
-        cmd = resizeVolumeAPI.resizeVolumeCmd()
-        cmd.id = volume.id
-        cmd.diskofferingid = offering.id
-        self.apiClient.resizeVolume(cmd)
-        return self._wait_ready(volume.id, timeout=600)
 
     def _force_delete_pool(self, pool):
         """CloudStack force-delete, then the ONTAP FlexVol and export policy.

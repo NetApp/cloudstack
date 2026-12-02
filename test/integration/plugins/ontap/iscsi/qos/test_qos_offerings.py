@@ -107,14 +107,14 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     def test_01_fixed_disk_without_iops(self):
         """A fixed disk with no IOPS creates the volume and no ONTAP policy."""
         offering = self._disk_offering()
-        volume = self._create_data_volume(offering)
+        volume = self._create_volume(self.__class__.pool.id, offering=offering)
         self._assert_no_qos(volume)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
     def test_02_fixed_disk_max_iops_only(self):
         """A fixed disk with only a maximum maps to cs_0_to_{max}."""
         offering = self._disk_offering(miniops=0, maxiops=410, zero_min=True)
-        volume = self._create_data_volume(offering)
+        volume = self._create_volume(self.__class__.pool.id, offering=offering)
         self._assert_qos(volume, 0, 410)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
@@ -135,14 +135,16 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         offering = self._disk_offering(
             custom_size=True, miniops=0, maxiops=470, zero_min=True
         )
-        volume = self._create_data_volume(offering, size=1)
+        volume = self._create_volume(self.__class__.pool.id, offering=offering, size=1)
         self._assert_qos(volume, 0, 470)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
     def test_06_custom_iops_disk_max_only(self):
         """Custom IOPS with a zero minimum stores only the maximum."""
         offering = self._disk_offering(custom_iops=True)
-        volume = self._create_data_volume(offering, miniops=0, maxiops=480)
+        volume = self._create_volume(
+            self.__class__.pool.id, offering=offering, miniops=0, maxiops=480,
+        )
         self._assert_qos(volume, 0, 480)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
@@ -157,8 +159,9 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     def test_08_custom_size_and_custom_iops(self):
         """Size and IOPS can both be chosen when the volume is created."""
         offering = self._disk_offering(custom_size=True, custom_iops=True)
-        volume = self._create_data_volume(
-            offering, size=1, miniops=0, maxiops=500
+        volume = self._create_volume(
+            self.__class__.pool.id, offering=offering,
+            size=1, miniops=0, maxiops=500,
         )
         self._assert_qos(volume, 0, 500)
 
@@ -170,32 +173,26 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
                 miniops=0, maxiops=max_iops, zero_min=True,
                 provisioningtype=provisioning,
             )
-            volume = self._create_data_volume(offering)
+            volume = self._create_volume(self.__class__.pool.id, offering=offering)
             self._assert_qos(volume, 0, max_iops)
             self._delete_volume(volume)
-            self._volumes.remove(volume)
-            self.__class__.extra_volumes.remove(volume)
             self._assert_policy_absent(0, max_iops)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
     def test_10_shared_policy_survives_until_last_volume(self):
         """Two volumes with the same IOPS share a policy until both are gone."""
         offering = self._disk_offering(miniops=0, maxiops=610, zero_min=True)
-        first = self._create_data_volume(offering)
-        second = self._create_data_volume(offering)
+        first = self._create_volume(self.__class__.pool.id, offering=offering)
+        second = self._create_volume(self.__class__.pool.id, offering=offering)
         self._assert_qos(first, 0, 610)
         self._assert_qos(second, 0, 610)
         policy = self.ontap.get_qos_policy(self.svm_name, self._policy_name(0, 610))
         if policy is not None and policy.get("object_count") is not None:
             self.assertGreaterEqual(int(policy["object_count"]), 2)
         self._delete_volume(first)
-        self._volumes.remove(first)
-        self.__class__.extra_volumes.remove(first)
         survivor = self._assert_qos(second, 0, 610)
         self.assertIsNotNone(survivor)
         self._delete_volume(second)
-        self._volumes.remove(second)
-        self.__class__.extra_volumes.remove(second)
         self._assert_policy_absent(0, 610)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
@@ -203,9 +200,10 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         """Resizing onto another disk offering replaces the QoS policy."""
         original = self._disk_offering(disksize=1, miniops=0, maxiops=415, zero_min=True)
         resized = self._disk_offering(disksize=2, miniops=0, maxiops=825, zero_min=True)
-        volume = self._create_data_volume(original)
+        volume = self._create_volume(self.__class__.pool.id, offering=original)
         self._assert_qos(volume, 0, 415)
-        self._resize(volume, resized)
+        self._resize_volume(volume.id, disk_offering=resized)
+        self._wait_ready(volume.id, timeout=600)
         self._assert_qos(volume, 0, 825)
         self._assert_policy_absent(0, 415)
 
@@ -214,9 +212,10 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         """Resizing onto a disk offering without IOPS removes the policy."""
         original = self._disk_offering(disksize=1, miniops=0, maxiops=430, zero_min=True)
         cleared = self._disk_offering(disksize=2)
-        volume = self._create_data_volume(original)
+        volume = self._create_volume(self.__class__.pool.id, offering=original)
         self._assert_qos(volume, 0, 430)
-        self._resize(volume, cleared)
+        self._resize_volume(volume.id, disk_offering=cleared)
+        self._wait_ready(volume.id, timeout=600)
         self._assert_no_qos(volume)
         self._assert_policy_absent(0, 430)
 
@@ -254,8 +253,9 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         offering = self._disk_offering(custom_iops=True)
         name = self._new_volume_name()
         with self.assertRaises(Exception) as caught:
-            self._create_data_volume(
-                offering, name=name, miniops=400, maxiops=100
+            self._create_volume(
+                self.__class__.pool.id, offering=offering, name=name,
+                miniops=400, maxiops=100,
             )
         self.assertIn(MIN_ABOVE_MAX, str(caught.exception))
         self._delete_volumes_named(name)
@@ -275,7 +275,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
             self.__class__.pool2 = pool
             name = self._new_volume_name()
             with self.assertRaises(Exception) as caught:
-                self._create_data_volume(offering, name=name, pool=pool)
+                self._create_volume(pool.id, offering=offering, name=name)
             self.assertIn(POOL_IOPS_EXCEEDED, str(caught.exception))
             self._delete_volumes_named(name)
             self._assert_policy_absent(200, 200)
@@ -368,7 +368,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         compute = self._fixed_compute()
         vm = self._deploy(compute, root_disk=root_disk)
         self._assert_no_qos(self._root_volume(vm))
-        data = self._create_data_volume(data_disk)
+        data = self._create_volume(self.__class__.pool.id, offering=data_disk)
         self._attach(vm, data)
         self._assert_qos(data, 0, 545)
 
@@ -380,7 +380,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         compute = self._fixed_compute()
         vm = self._deploy(compute, root_disk=root_disk)
         self._assert_qos(self._root_volume(vm), 0, 550)
-        data = self._create_data_volume(data_disk)
+        data = self._create_volume(self.__class__.pool.id, offering=data_disk)
         self._attach(vm, data)
         self._assert_qos(data, 0, 560)
         self._assert_qos(self._root_volume(vm), 0, 550)
@@ -389,7 +389,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     def test_26_hypervisor_rate_limits_do_not_create_ontap_policy(self):
         """Hypervisor byte and IOPS rates are not an ONTAP QoS policy."""
         offering = self._disk_offering(bytesreadrate=1048576)
-        volume = self._create_data_volume(offering)
+        volume = self._create_volume(self.__class__.pool.id, offering=offering)
         self._assert_no_qos(volume)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
@@ -466,11 +466,11 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
                 name="QosResizeCap_%d" % random.randint(0, 99999),
             )
             self.__class__.pool2 = pool
-            volume = self._create_data_volume(original, pool=pool)
+            volume = self._create_volume(pool.id, offering=original)
             self._assert_qos(volume, 50, 500, pool=pool)
 
             with self.assertRaises(Exception) as caught:
-                self._resize(volume, rejected)
+                self._resize_volume(volume.id, disk_offering=rejected)
             self.assertIn(POOL_IOPS_EXCEEDED, str(caught.exception))
 
             self._assert_qos(volume, 50, 500, pool=pool)
@@ -478,9 +478,5 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         finally:
             if volume is not None:
                 self._delete_volume(volume, pool=pool)
-                if volume in self._volumes:
-                    self._volumes.remove(volume)
-                if volume in self.__class__.extra_volumes:
-                    self.__class__.extra_volumes.remove(volume)
             self._force_delete_pool(pool)
             self._delete_unused_qos_policy(self._policy_name(50, 500))

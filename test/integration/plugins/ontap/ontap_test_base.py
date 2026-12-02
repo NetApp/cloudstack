@@ -1274,21 +1274,26 @@ class OntapTestBase(cloudstackTestCase):
             % (label, vol_id, vm_id, getattr(vol, "virtualmachineid", None)),
         )
 
-    def _detach_volume_if_attached(self, vol_id):
-        """Detach the volume when a VM holds it. No-op otherwise."""
-        vols = self.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
+    @classmethod
+    def _detach_volume_if_attached(cls, vol_id):
+        """Detach the volume when a VM holds it, then wait until it is free.
+
+        A classmethod so tearDownClass can call it. The wait gives deleteVolume
+        a volume that CloudStack no longer reports as attached.
+        """
+        vols = cls.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
         if not vols or not getattr(vols[0], "virtualmachineid", None):
             return
         try:
             cmd = detachVolumeAPI.detachVolumeCmd()
             cmd.id = vol_id
-            self.apiClient.detachVolume(cmd)
+            cls.apiClient.detachVolume(cmd)
         except Exception as e:
             logger.warning("Could not detach volume %s: %s" % (vol_id, e))
             return
         deadline = time.time() + 120
         while time.time() < deadline:
-            vols = self.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
+            vols = cls.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
             if not vols or not getattr(vols[0], "virtualmachineid", None):
                 return
             time.sleep(5)
@@ -2336,24 +2341,56 @@ class OntapTestBase(cloudstackTestCase):
             "(got %d, want %d)" % (label, after_ontap, before_ontap),
         )
 
-    def _create_volume(self, pool_id):
-        """Create a data volume on the given pool; uses _vol_name_prefix."""
+    def _create_volume(self, pool_id, offering=None, size=None, miniops=None,
+                       maxiops=None, name=None):
+        """Create a data volume on the given pool.
+
+        With no extras, the class disk offering and a generated name are used.
+        When offering is set, size, miniops, and maxiops are sent only when
+        given, and the volume is tracked for QoS cleanup.
+        """
         cmd = createVolumeAPI.createVolumeCmd()
-        cmd.name = "%s_%d" % (self._vol_name_prefix, random.randint(0, 99999))
-        cmd.diskofferingid = self.disk_offering_id
+        if name is not None:
+            cmd.name = name
+        elif offering is not None:
+            cmd.name = "%s%d" % (
+                self._vol_name_prefix, random.randint(100000, 999999))
+        else:
+            cmd.name = "%s_%d" % (self._vol_name_prefix, random.randint(0, 99999))
+        if offering is not None:
+            cmd.diskofferingid = offering.id
+        else:
+            cmd.diskofferingid = self.disk_offering_id
         cmd.zoneid = self.zone.id
         cmd.storageid = pool_id
         cmd.account = self.account.name
         cmd.domainid = self.domain.id
-        return self.apiClient.createVolume(cmd)
+        if size is not None:
+            cmd.size = int(size)
+        if miniops is not None:
+            cmd.miniops = int(miniops)
+        if maxiops is not None:
+            cmd.maxiops = int(maxiops)
+        volume = self.apiClient.createVolume(cmd)
+        if offering is not None:
+            self._remember_volume(volume)
+        return volume
 
-    def _resize_volume(self, volume_id, size_gib, shrink_ok=False):
-        """Resize a volume to ``size_gib`` through the CloudStack API."""
+    def _resize_volume(self, volume_id, size_gib=None, shrink_ok=False,
+                       disk_offering=None):
+        """Resize a volume by size, or move it onto another disk offering.
+
+        A fixed offering supplies its own size, so no size is sent when
+        disk_offering is set. The API rejects a size on a non-custom offering.
+        """
         cmd = resizeVolumeAPI.resizeVolumeCmd()
         cmd.id = volume_id
-        cmd.size = size_gib
-        if shrink_ok:
-            cmd.shrinkok = True
+        if disk_offering is not None:
+            cmd.diskofferingid = disk_offering.id
+        else:
+            cmd.size = size_gib
+            if shrink_ok:
+                cmd.shrinkok = True
         return self.apiClient.resizeVolume(cmd)
 
     def _poll_volume_size(self, volume_id, expected_bytes, timeout=180,
