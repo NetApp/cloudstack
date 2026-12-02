@@ -19,7 +19,7 @@
 Sequential workflow integration tests for NetApp ONTAP data volume lifecycle
 with a running virtual machine.
 
-Tests are numbered test_01 ... test_27, plus test_03a and test_03b, and must
+Tests are numbered test_01 ... test_20, plus test_03a and test_03b, and must
 run in that order.  Each step builds on the shared state established by the
 previous step.
 
@@ -41,34 +41,24 @@ Workflow:
   07  Verify shrinking the volume is rejected without changing its size
   08  Start the VM — VM Running; volume still attached; FlexVol online
   09  Open an SSH port forward to the VM; write ROOT and DATA files
-  10  Snapshot the ROOT volume of the running VM
-  11  Snapshot the DATA volume of the running VM (kept for step 14)
-  12  Revert a volume snapshot while the VM is Running — rejected
-  13  ROOT volume revert: write before-snapshot, snapshot, write
-      after-snapshot, revert, file is back to before-snapshot
-  14  DATA: snapshot again, revert to the step-11 snapshot then to this
-      one, then delete both while the VM is still running
-  15  Write before-s1; VM snapshot of the running VM (kept for step 17)
-  16  Write before-s2, stop, VM snapshot (kept for step 17)
-  17  Revert to the step-15 snapshot, then to the step-16 snapshot, then
+  10  Write before-s1; VM snapshot of the running VM (kept for step 12)
+  11  Write before-s2, stop, VM snapshot (kept for step 12)
+  12  Revert to the step-10 snapshot, then to the step-11 snapshot, then
       delete both while the VM is still running
-  18  Two VM snapshot requests for the same VM at once — both succeed
-  19  Deploy a second VM whose ROOT disk is on the same pool
-  20  Revert VM-A's ROOT; VM-B's file is unchanged
-  21  VM snapshots of both VMs at the same time
-  22  Volume snapshot of VM-A while VM-B's ROOT reverts
-  23  VM snapshot of VM-A while VM-B reverts to its VM snapshot
-  24  Detach the ONTAP data volume from the VM
-  25  Grow the detached data volume
-  26  Expunge the second VM while it still has a VM snapshot
-  27  Destroy VM (cache still survives); delete ONTAP volume; enter
+  13  Two VM snapshot requests for the same VM at once — both succeed
+  14  Deploy a second VM whose ROOT disk is on the same pool
+  15  VM snapshots of both VMs at the same time
+  16  VM snapshot of VM-A while VM-B reverts to its VM snapshot
+  17  Detach the ONTAP data volume from the VM
+  18  Grow the detached data volume
+  19  Expunge the second VM while it still has a VM snapshot
+  20  Destroy VM (cache still survives); delete ONTAP volume; enter
       maintenance; force-delete pool
 
 Snapshot steps only create and verify; tearDown deletes every snapshot the
-step created and waits for its FlexVol snapshot to go.  Step 11 keeps its
-DATA snapshot so step 14 can revert to it and then delete both DATA
-snapshots while the VM is running.  Steps 15 and 16 keep their VM snapshots
-so step 17 can revert to them and then delete both while the VM is running.
+step created and waits for its FlexVol snapshot to go.  Steps 10 and 11 keep
+their VM snapshots so step 12 can revert to them and then delete both while
+the VM is running.
 
 Guest login for the CentOS 5.5 template comes from ontap.cfg
 (cloudstack.templateUsername / templatePassword); see guest_ssh.py.
@@ -87,115 +77,35 @@ Running:
 Note: Tests share class-level state (sequential).  Always run the full suite.
 """
 
-import base64
 import logging
 import random
 import threading
 import time
-import unittest
 
 from nose.plugins.attrib import attr
 
 from marvin.cloudstackAPI import (
-    attachVolume as attachVolumeAPI,
-    createNetwork as createNetworkAPI,
-    createStoragePool as createStoragePoolAPI,
-    deleteNetwork as deleteNetworkAPI,
-    deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyVirtualMachine as destroyVirtualMachineAPI,
     detachVolume as detachVolumeAPI,
-    enableStorageMaintenance,
-    listNetworkOfferings as listNetworkOfferingsAPI,
-    listNetworks as listNetworksAPI,
-    listVirtualMachines as listVirtualMachinesAPI,
     listVolumes as listVolumesAPI,
     stopVirtualMachine as stopVirtualMachineAPI,
-    updateStoragePool as updateStoragePoolAPI,
 )
-from marvin.lib.base import ServiceOffering, Snapshot, StoragePool, VmSnapshot, Volume
-from marvin.lib.common import list_storage_pools
+from marvin.lib.base import VmSnapshot
 
-from guest_ssh import GuestSsh, guest_credentials, new_token, open_ssh_port
-from ontap_test_base import OntapRestClient, OntapTestBase, _parse_pool_details, get_datacenter_config
+from guest_ssh import new_token
 from helpers import template_cache_util as tcu
-from helpers.template_cache_base import (
-    find_ready_kvm_template,
-    tagged_compute_offering_data,
-    template_cache_capacity_bytes,
-    template_cache_tags,
-)
+
+from helpers.snapshot_base import OntapSnapshotBase
+from ontap_test_base import _is_rejected, _list_vols_cmd
+
 
 logger = logging.getLogger("TestOntapVMVolumeAttach")
 
 TAG = "vm_volume_workflow"
 
 
-# ---------------------------------------------------------------------------
-# Test data
-# ---------------------------------------------------------------------------
-
-class TestData:
-    account = "account"
-    ontap = "ontap"
-    primaryStorage = "primaryStorage"
-    provider = "provider"
-    scope = "scope"
-    tags = "tags"
-
-    DETAIL_USERNAME = "username"
-    DETAIL_PASSWORD = "password"
-    DETAIL_SVM_NAME = "svmName"
-    DETAIL_PROTOCOL = "protocol"
-    DETAIL_STORAGE_IP = "storageIP"
-
-    ONTAP_MIN_VOLUME_SIZE = 1677721600
-    # Used when ontap.cfg has neither templateCacheCapacitybytes nor capacitybytes.
-    DEFAULT_POOL_SIZE = 50 * 1024 ** 3
-
-    def __init__(self, storage_ip, svm_name, username, password,
-                 protocol="NFS3", scope="CLUSTER", provider="NetApp ONTAP",
-                 tags="ontap-nfs3", capacitybytes=None):
-        if not capacitybytes:
-            capacitybytes = TestData.DEFAULT_POOL_SIZE
-        encoded_password = base64.b64encode(password.encode()).decode()
-        self.testdata = {
-            TestData.ontap: {
-                TestData.DETAIL_STORAGE_IP: storage_ip,
-                TestData.DETAIL_SVM_NAME: svm_name,
-                TestData.DETAIL_USERNAME: username,
-                TestData.DETAIL_PASSWORD: password,
-            },
-            TestData.account: {
-                "email": "ontap-vm-vol@test.com",
-                "firstname": "ONTAP",
-                "lastname": "VMVol",
-                "username": "ontap_vm_vol_%d" % random.randint(0, 9999),
-                "password": "password",
-            },
-            TestData.primaryStorage: {
-                "name": "OntapVMVol_%d" % random.randint(0, 9999),
-                TestData.scope: scope,
-                TestData.provider: provider,
-                TestData.tags: tags,
-                "capacitybytes": capacitybytes,
-                "managed": True,
-                "details": {
-                    TestData.DETAIL_USERNAME: username,
-                    TestData.DETAIL_PASSWORD: encoded_password,
-                    TestData.DETAIL_SVM_NAME: svm_name,
-                    TestData.DETAIL_PROTOCOL: protocol,
-                    TestData.DETAIL_STORAGE_IP: storage_ip,
-                },
-            },
-        }
-
-
-# ---------------------------------------------------------------------------
-# Sequential workflow test class
-# ---------------------------------------------------------------------------
-
-class TestOntapVMVolumeAttach(OntapTestBase):
+class TestOntapVMVolumeAttach(OntapSnapshotBase):
     """
     Tests ONTAP data volume lifecycle with a running CloudStack VM whose ROOT
     volume is on the ONTAP pool (primary template cache).
@@ -204,351 +114,6 @@ class TestOntapVMVolumeAttach(OntapTestBase):
     """
 
     PROTOCOL = "NFS3"
-
-    # ---- extra shared state beyond OntapTestBase -----------------------
-    vm = None              # running VirtualMachine
-    vm2 = None             # second VM used only to verify template-cache reuse
-    template_id = None     # KVM template ID discovered at setup
-    template_db_id = None  # numeric vm_template.id (template_spool_ref key)
-    pool_db_id = None      # numeric storage_pool.id (template_spool_ref key)
-    service_offering_id = None
-    network_id = None      # None for Basic zones
-    _created_network_id = None  # network created by this suite for Advanced zones
-    initial_volume_size = None
-    target_volume_size = None
-    volume_path = None
-    vm_ssh = None          # (public_ip, public_port) forwarded to vm:22
-    vm2_ssh = None
-    vm_snap_running = None  # step 15 snapshot, reused by step 17
-    vm_snap_stopped = None  # step 16 snapshot, reused by step 17
-    token_s1 = None
-    token_s2 = None
-    kept_ontap_snaps = None
-    data_snap_older = None  # step 11 DATA snapshot, reused by step 14
-    data_token_older = None
-    kept_data_ontap_snaps = None
-    guest_user = "root"
-    guest_password = "password"
-
-    _vol_name_prefix = "OntapVMVol"
-
-    # ---- setup ---------------------------------------------------------
-
-    @classmethod
-    def setUpClass(cls):
-        super(TestOntapVMVolumeAttach, cls).setUpClass()
-        testclient = super(
-            TestOntapVMVolumeAttach, cls
-        ).getClsTestClient()
-
-        cls.apiClient = testclient.getApiClient()
-        cls.dbConnection = testclient.getDbConnection()
-        config = get_datacenter_config(testclient, cls)
-
-        ontap_cfg = config.get("ontap", {})
-        pool_cfg = config.get("storagePool", {})
-        storage_ip = ontap_cfg.get("storageIP", "")
-        svm_name = ontap_cfg.get("svmName", "")
-        username = ontap_cfg.get("username", "")
-        password = ontap_cfg.get("password", "")
-        nfs3_cfg = pool_cfg.get("protocols", {}).get("nfs3", {})
-        if not nfs3_cfg.get("enabled", True):
-            raise unittest.SkipTest(
-                "NFS3 tests disabled in ontap.cfg "
-                "(set protocols.nfs3.enabled=true to enable)"
-            )
-        protocol = "NFS3"
-        scope = pool_cfg.get("storagePoolScope", "CLUSTER")
-        provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
-        # Dedicated tag shared by the pool and the compute offering so the
-        # VM's ROOT volume is placed on this ONTAP pool (template cache path).
-        tags = template_cache_tags(nfs3_cfg, "nfs3")
-        capacitybytes = template_cache_capacity_bytes(pool_cfg)
-
-        cls.testdata = TestData(
-            storage_ip, svm_name, username, password,
-            protocol=protocol, scope=scope, provider=provider,
-            tags=tags, capacitybytes=capacitybytes,
-        ).testdata
-        cls.ontap = OntapRestClient(storage_ip, username, password)
-        cls.svm_name = svm_name
-
-        cls._setup_cloudstack_resources(config, cls.testdata[TestData.account])
-
-        cls.guest_user, cls.guest_password = guest_credentials(config)
-
-        # Discover a suitable user KVM template in the zone (must be fully
-        # downloaded; system-type templates are excluded as they cannot be
-        # deployed as user VMs).
-        template = find_ready_kvm_template(cls.apiClient, cls.zone.id)
-        if template is not None:
-            cls.template_id = template.id
-            cls.template_db_id = tcu.get_db_id(
-                cls.dbConnection, "vm_template", cls.template_id
-            )
-        else:
-            logger.warning(
-                "No ready user KVM template found in zone '%s'. "
-                "Tests that deploy VMs will be skipped until a template "
-                "finishes downloading." % cls.zone.name
-            )
-            cls.template_id = None
-
-        service_offering = ServiceOffering.create(
-            cls.apiClient, tagged_compute_offering_data(tags, "OntapNFS3VMSO")
-        )
-        cls._cleanup.append(service_offering)
-        cls.service_offering_id = service_offering.id
-
-        # Detect zone type; resolve network ID for Advanced zones
-        cls.network_id = None
-        zone_type = getattr(cls.zone, "networktype", "Basic")
-        if zone_type.lower() == "advanced":
-            # Find a network already accessible to the test account
-            net_cmd = listNetworksAPI.listNetworksCmd()
-            net_cmd.zoneid = cls.zone.id
-            net_cmd.account = cls.account.name
-            net_cmd.domainid = cls.domain.id
-            nets = cls.apiClient.listNetworks(net_cmd) or []
-            if nets:
-                cls.network_id = nets[0].id
-            else:
-                # Create an Isolated guest network for the test account
-                no_cmd = listNetworkOfferingsAPI.listNetworkOfferingsCmd()
-                no_cmd.state = "Enabled"
-                no_cmd.guestiptype = "Isolated"
-                no_cmd.specifyvlan = "false"
-                no_offerings = cls.apiClient.listNetworkOfferings(no_cmd) or []
-                snat_offering = next(
-                    (o for o in no_offerings
-                     if "SourceNat" in o.name and "Vpc" not in o.name
-                     and "NSX" not in o.name and "Netris" not in o.name),
-                    no_offerings[0] if no_offerings else None
-                )
-                if snat_offering:
-                    cn_cmd = createNetworkAPI.createNetworkCmd()
-                    cn_cmd.zoneid = cls.zone.id
-                    cn_cmd.networkofferingid = snat_offering.id
-                    cn_cmd.name = "ontap-nfs3-vm-net-%d" % random.randint(
-                        0, 9999)
-                    cn_cmd.displaytext = "ONTAP NFS3 VM test network"
-                    cn_cmd.account = cls.account.name
-                    cn_cmd.domainid = cls.domain.id
-                    net = cls.apiClient.createNetwork(cn_cmd)
-                    cls.network_id = net.id
-                    cls._created_network_id = net.id
-
-    @classmethod
-    def tearDownClass(cls):
-        """Destroy the VMs first, then delegate pool/volume cleanup to super."""
-        cls._delete_kept_data_snapshot()
-        cls._delete_kept_vm_snapshots()
-        for vm in (cls.vm2, cls.vm):
-            if vm is None:
-                continue
-            try:
-                cls._stop_and_expunge_vm(vm.id)
-            except Exception as e:
-                logger.warning("tearDownClass: could not stop/destroy VM %s: "
-                               "%s" % (vm.id, e))
-                try:
-                    dest_cmd = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
-                    dest_cmd.id = vm.id
-                    dest_cmd.expunge = True
-                    cls.apiClient.destroyVirtualMachine(dest_cmd)
-                except Exception as de:
-                    logger.warning("tearDownClass: could not destroy VM %s: "
-                                   "%s" % (vm.id, de))
-        cls.vm2 = None
-        cls.vm = None
-
-        # Delete the guest network created for this account in Advanced zones.
-        if cls._created_network_id is not None:
-            try:
-                dn_cmd = deleteNetworkAPI.deleteNetworkCmd()
-                dn_cmd.id = cls._created_network_id
-                cls.apiClient.deleteNetwork(dn_cmd)
-                cls._created_network_id = None
-            except Exception as e:
-                logger.warning(
-                    "tearDownClass: could not delete network %s: %s"
-                    % (cls._created_network_id, e))
-
-        super(TestOntapVMVolumeAttach, cls).tearDownClass()
-
-    @classmethod
-    def _stop_and_expunge_vm(cls, vm_id):
-        """Force-stop the VM if needed, then destroy it with expunge."""
-        vms = cls.apiClient.listVirtualMachines(_list_vms_cmd(vm_id))
-        current_state = vms[0].state if vms else "unknown"
-        if current_state.lower() not in ("stopped", "destroyed",
-                                          "expunging", "error"):
-            stop_cmd = stopVirtualMachineAPI.stopVirtualMachineCmd()
-            stop_cmd.id = vm_id
-            stop_cmd.forced = True
-            cls.apiClient.stopVirtualMachine(stop_cmd)
-            _wait_for_vm_state(cls.apiClient, vm_id, "Stopped", timeout=120)
-        dest_cmd = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
-        dest_cmd.id = vm_id
-        dest_cmd.expunge = True
-        cls.apiClient.destroyVirtualMachine(dest_cmd)
-
-    # ---- pool creation helper -----------------------------------------
-
-    def _create_pool(self):
-        ps = self.testdata[TestData.primaryStorage]
-        storage_ip = self.testdata[TestData.ontap][TestData.DETAIL_STORAGE_IP]
-        pool_name = "OntapVMVol_%d" % random.randint(0, 99999)
-
-        cmd = createStoragePoolAPI.createStoragePoolCmd()
-        cmd.name = pool_name
-        cmd.url = "nfs://%s/ontap" % storage_ip
-        cmd.zoneid = self.zone.id
-        cmd.clusterid = self.cluster.id
-        cmd.podid = self.cluster.podid
-        cmd.scope = ps[TestData.scope]
-        cmd.provider = ps[TestData.provider]
-        cmd.tags = ps[TestData.tags]
-        cmd.capacitybytes = ps["capacitybytes"]
-        cmd.hypervisor = "KVM"
-        cmd.managed = True
-
-        count = 1
-        for key, value in ps["details"].items():
-            setattr(cmd, "details[{}].{}".format(count, key), value)
-            count += 1
-
-        response = self.apiClient.createStoragePool(cmd)
-        return StoragePool(response.__dict__)
-
-    # ---- VM state helpers ----------------------------------------------
-
-    def _volume_state(self, vol_id):
-        """Return the current CloudStack state string for a volume."""
-        cmd = listVolumesAPI.listVolumesCmd()
-        cmd.id = vol_id
-        vols = self.apiClient.listVolumes(cmd)
-        return vols[0].state if vols else "unknown"
-
-    # ---- snapshot step helpers (steps 09-23) ---------------------------
-
-    def setUp(self):
-        super(TestOntapVMVolumeAttach, self).setUp()
-        self._volume_snapshot_ids = []
-        self._vm_snapshot_ids = []
-        self._extra_volume_ids = []
-        self._created_ontap_snaps = set()
-
-    def tearDown(self):
-        """
-        Delete the snapshots and extra volumes a step created, then check
-        their FlexVol snapshots are gone from ONTAP.
-        """
-        for snap_id in self._vm_snapshot_ids:
-            try:
-                VmSnapshot.deleteVMSnapshot(self.apiClient, snap_id)
-            except Exception as exc:
-                logger.warning("tearDown: VM snapshot %s: %s" % (snap_id, exc))
-        self._delete_failed_vm_snapshots()
-        for snap_id in self._volume_snapshot_ids:
-            try:
-                Snapshot({"id": snap_id}).delete(self.apiClient)
-            except Exception as exc:
-                logger.warning("tearDown: volume snapshot %s: %s" % (snap_id, exc))
-        for vol_id in self._extra_volume_ids:
-            try:
-                cmd = deleteVolumeAPI.deleteVolumeCmd()
-                cmd.id = vol_id
-                self.apiClient.deleteVolume(cmd)
-            except Exception as exc:
-                logger.warning("tearDown: volume %s: %s" % (vol_id, exc))
-        if self._created_ontap_snaps and not self._wait_ontap_snaps_gone(
-                self._created_ontap_snaps, fail=False):
-            logger.warning("tearDown: FlexVol snapshots still present: %s"
-                           % sorted(self._created_ontap_snaps))
-        super(TestOntapVMVolumeAttach, self).tearDown()
-
-    @classmethod
-    def _destroy_second_vm(cls):
-        if cls.vm2 is None:
-            return
-        try:
-            cmd = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
-            cmd.id = cls.vm2.id
-            cmd.expunge = True
-            cls.apiClient.destroyVirtualMachine(cmd)
-        except Exception as exc:
-            logger.warning("Could not destroy second VM %s: %s" % (cls.vm2.id, exc))
-        cls.vm2 = None
-        cls.vm2_ssh = None
-
-    @classmethod
-    def _delete_kept_vm_snapshots(cls):
-        """Delete the step 15/16 snapshots when step 17 did not take them over."""
-        for snap in (cls.vm_snap_running, cls.vm_snap_stopped):
-            if snap is None:
-                continue
-            try:
-                VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id)
-            except Exception as exc:
-                logger.warning("tearDownClass: VM snapshot %s: %s" % (snap.id, exc))
-        cls.vm_snap_running = None
-        cls.vm_snap_stopped = None
-        cls.token_s1 = None
-        cls.token_s2 = None
-        cls.kept_ontap_snaps = set()
-
-    @classmethod
-    def _delete_kept_data_snapshot(cls):
-        """Delete the step 11 DATA snapshot when step 14 did not take it over."""
-        snap = cls.data_snap_older
-        if snap is None:
-            return
-        try:
-            Snapshot({"id": snap.id}).delete(cls.apiClient)
-        except Exception as exc:
-            logger.warning("tearDownClass: volume snapshot %s: %s" % (snap.id, exc))
-        cls.data_snap_older = None
-        cls.data_token_older = None
-        cls.kept_data_ontap_snaps = set()
-
-    def _keep_data_snapshot(self, snap, ontap_names, token):
-        """Leave the step 11 DATA snapshot in place for step 14."""
-        if snap.id in self._volume_snapshot_ids:
-            self._volume_snapshot_ids.remove(snap.id)
-        names = set(ontap_names)
-        self._created_ontap_snaps -= names
-        self.__class__.data_snap_older = snap
-        self.__class__.data_token_older = token
-        self.__class__.kept_data_ontap_snaps = names
-
-    def _adopt_kept_data_snapshot(self):
-        """Hand the step 11 DATA snapshot to step 14."""
-        snap = self.__class__.data_snap_older
-        token = self.__class__.data_token_older
-        if snap is None or not token:
-            self.skipTest("DATA snapshot from test_11 is required")
-        ontap_names = set(self.__class__.kept_data_ontap_snaps or [])
-        self._volume_snapshot_ids.append(snap.id)
-        self._created_ontap_snaps |= ontap_names
-        self.__class__.data_snap_older = None
-        self.__class__.data_token_older = None
-        self.__class__.kept_data_ontap_snaps = set()
-        return snap, token, ontap_names
-
-    def _delete_volume_snapshot_while_running(self, vm, snap, ontap_names, token):
-        """Delete a volume snapshot while its VM is still running."""
-        Snapshot({"id": snap.id}).delete(self.apiClient)
-        if snap.id in self._volume_snapshot_ids:
-            self._volume_snapshot_ids.remove(snap.id)
-        names = set(ontap_names)
-        self._created_ontap_snaps -= names
-        self._wait_until_gone(
-            lambda: self._volume_snapshot_listed(snap.id),
-            "Volume snapshot %s still listed after delete" % snap.id)
-        self._wait_ontap_snaps_gone(names)
-        self.assertEqual(self._vm_state(vm.id), "Running")
-        self._assert_marker(token, disk="DATA", msg="after volume snapshot delete")
 
     def _delete_vm_snapshot_while_running(self, vm, snap, ontap_names, token):
         """Delete a VM snapshot while that VM is still running."""
@@ -572,7 +137,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         return {name for name in names if str(name).endswith(suffix)}
 
     def _keep_vm_snapshot(self, snap, ontap_names, which):
-        """Leave this VM snapshot in place for step 17."""
+        """Leave this VM snapshot in place for step 12."""
         if snap.id in self._vm_snapshot_ids:
             self._vm_snapshot_ids.remove(snap.id)
         names = set(ontap_names)
@@ -585,13 +150,13 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         setattr(self.__class__, which, snap)
 
     def _adopt_kept_vm_snapshots(self):
-        """Hand the step 15 and 16 snapshots to this step's tearDown."""
+        """Hand the step 10 and 11 snapshots to this step's tearDown."""
         s1 = self.__class__.vm_snap_running
         s2 = self.__class__.vm_snap_stopped
         token_a = self.__class__.token_s1
         token_b = self.__class__.token_s2
         if s1 is None or s2 is None or not token_a or not token_b:
-            self.skipTest("VM snapshots from test_15 and test_16 are required")
+            self.skipTest("VM snapshots from test_10 and test_11 are required")
         ontap_names = set(self.__class__.kept_ontap_snaps or [])
         self._vm_snapshot_ids.extend([s1.id, s2.id])
         self._created_ontap_snaps |= ontap_names
@@ -601,184 +166,6 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self.__class__.token_s2 = None
         self.__class__.kept_ontap_snaps = set()
         return s1, s2, token_a, token_b, ontap_names
-
-    def _require_snapshot_vm(self, ssh=True):
-        if self.__class__.vm is None:
-            self.skipTest("VM not deployed — test_03 was skipped (no ready template)")
-        if ssh and self.__class__.vm_ssh is None:
-            self.skipTest("Guest SSH not set up — test_09 must pass first")
-        self._start_vm(self.__class__.vm.id)
-        return self.__class__.vm
-
-    def _require_second_vm(self):
-        self._require_snapshot_vm()
-        if self.__class__.vm2 is None or self.__class__.vm2_ssh is None:
-            self.skipTest("Second VM not deployed — test_19 must pass first")
-        self._start_vm(self.__class__.vm2.id)
-        return self.__class__.vm2
-
-    def _vm_state(self, vm_id):
-        vms = self.apiClient.listVirtualMachines(_list_vms_cmd(vm_id))
-        return vms[0].state if vms else None
-
-    def _stop_vm(self, vm_id):
-        if (self._vm_state(vm_id) or "").lower() == "stopped":
-            return
-        cmd = stopVirtualMachineAPI.stopVirtualMachineCmd()
-        cmd.id = vm_id
-        cmd.forced = True
-        self.apiClient.stopVirtualMachine(cmd)
-        self._poll_vm_state(vm_id, "Stopped", timeout=600)
-
-    def _root_volume(self, vm_id):
-        cmd = listVolumesAPI.listVolumesCmd()
-        cmd.virtualmachineid = vm_id
-        cmd.type = "ROOT"
-        cmd.listall = True
-        vols = self.apiClient.listVolumes(cmd) or []
-        self.assertTrue(vols, "No ROOT volume found for VM %s" % vm_id)
-        return vols[0]
-
-    def _guest(self, which="vm"):
-        host, port = getattr(self.__class__, "%s_ssh" % which)
-        return GuestSsh(host, port, self.guest_user, self.guest_password)
-
-    def _write_marker(self, token, which="vm", disks=("ROOT",)):
-        with self._guest(which) as guest:
-            if "ROOT" in disks:
-                guest.write_root_marker(token)
-            if "DATA" in disks:
-                guest.write_data_marker(token)
-
-    def _assert_marker(self, token, which="vm", disk="ROOT", msg=""):
-        with self._guest(which) as guest:
-            found = guest.read_data_marker() if disk == "DATA" else guest.read_root_marker()
-        self.assertEqual(found, token, "%s: %s marker on %s is %r, expected %r"
-                         % (msg, disk, which, found, token))
-
-    def _ontap_snap_names(self):
-        return {s.get("name") for s in self.ontap.list_snapshots(self.__class__.pool.name)}
-
-    def _assert_new_ontap_snaps(self, before, snaps, kind, msg):
-        """Return the FlexVol snapshot created for each CloudStack snapshot.
-
-        A volume snapshot is stored as ``..._cs<dbId>`` and a VM snapshot as
-        ``..._vm<dbId>``. ONTAP snapshots from its own schedule, such as
-        ``hourly.*`` or ``Anti_ransomware_*``, are ignored.
-        """
-        new = self._ontap_snap_names() - before
-        prefix = "cs" if kind == "volume" else "vm"
-        table = "snapshots" if kind == "volume" else "vm_snapshots"
-        matched = set()
-        missing = []
-        for snap in snaps:
-            db_id = tcu.get_db_id(self.dbConnection, table, snap.id)
-            suffix = "_%s%s" % (prefix, db_id)
-            hits = sorted(name for name in new if name.endswith(suffix))
-            if len(hits) != 1:
-                missing.append("%s (suffix %s, matches %s)" % (snap.id, suffix, hits))
-            else:
-                matched.add(hits[0])
-        self.assertFalse(
-            missing,
-            "%s: FlexVol snapshot missing for %s; new FlexVol snapshots: %s"
-            % (msg, missing, sorted(new)))
-        ignored = new - matched
-        if ignored:
-            logger.info("%s: ignoring FlexVol snapshots not created by this step: %s",
-                        msg, sorted(ignored))
-        self._created_ontap_snaps |= matched
-        return matched
-
-    def _assert_ontap_snaps_present(self, names, msg):
-        missing = set(names) - self._ontap_snap_names()
-        self.assertFalse(missing, "%s: FlexVol snapshots missing: %s" % (msg, sorted(missing)))
-
-    def _wait_ontap_snaps_gone(self, names, timeout=180, fail=True):
-        names = set(names)
-        deadline = time.time() + timeout
-        left = names
-        while time.time() < deadline:
-            left = names & self._ontap_snap_names()
-            if not left:
-                return True
-            time.sleep(5)
-        if fail:
-            self.fail("FlexVol snapshots %s still present after %ds" % (sorted(left), timeout))
-        return False
-
-    def _take_volume_snapshot(self, volume_id):
-        snap = Snapshot.create(self.apiClient, volume_id,
-                               account=self.account.name, domainid=self.domain.id)
-        self._volume_snapshot_ids.append(snap.id)
-        self.assertEqual(snap.state, "BackedUp",
-                         "Volume snapshot %s is %s, expected BackedUp" % (snap.id, snap.state))
-        return snap
-
-    def _take_vm_snapshot(self, vm_id):
-        snap = VmSnapshot.create(self.apiClient, vm_id, snapshotmemory="false",
-                                 name="ontap_%d" % random.randint(0, 999999))
-        self._vm_snapshot_ids.append(snap.id)
-        self.assertEqual(snap.state, "Ready",
-                         "VM snapshot %s is %s, expected Ready" % (snap.id, snap.state))
-        return snap
-
-    def _vm_snapshots_of(self, vm_id):
-        return VmSnapshot.list(self.apiClient, virtualmachineid=vm_id, listall=True) or []
-
-    def _delete_failed_vm_snapshots(self):
-        """Delete VM snapshots left in Error by a rejected create.
-
-        A rejected createVMSnapshot (ONTAP refusing while a revert's clones
-        exist) leaves its record behind with no id the test ever saw. Any
-        Instance Snapshot, even in Error, blocks detach, resize and destroy.
-        """
-        for vm in (self.__class__.vm, self.__class__.vm2):
-            if vm is None:
-                continue
-            try:
-                stale = [s for s in self._vm_snapshots_of(vm.id)
-                         if (getattr(s, "state", "") or "").lower() == "error"]
-            except Exception as exc:
-                logger.warning("tearDown: could not list VM snapshots of %s: %s"
-                               % (vm.id, exc))
-                continue
-            for snap in stale:
-                try:
-                    VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
-                except Exception as exc:
-                    logger.warning("tearDown: failed VM snapshot %s: %s"
-                                   % (snap.id, exc))
-
-    def _volume_snapshot_listed(self, snap_id):
-        listed = Snapshot.list(self.apiClient, id=snap_id, listall=True) or []
-        return any(getattr(item, "id", None) == snap_id for item in listed)
-
-    def _wait_until_gone(self, still_there, msg, timeout=180):
-        deadline = time.time() + timeout
-        while time.time() < deadline and still_there():
-            time.sleep(5)
-        self.assertFalse(still_there(), msg)
-
-    def _volume_revert_flow(self, disk):
-        """Write A, snapshot, write B, stop, revert, start; expect A."""
-        vm = self._require_snapshot_vm()
-        volume_id = (self.__class__.volume.id if disk == "DATA"
-                     else self._root_volume(vm.id).id)
-        token_a = new_token("before-volume-snapshot")
-        token_b = new_token("after-volume-snapshot")
-        self._write_marker(token_a, disks=(disk,))
-        before = self._ontap_snap_names()
-        snap = self._take_volume_snapshot(volume_id)
-        new = self._assert_new_ontap_snaps(before, [snap], "volume", "%s volume snapshot" % disk)
-        self._write_marker(token_b, disks=(disk,))
-
-        self._stop_vm(vm.id)
-        Volume.revertToSnapshot(self.apiClient, snap.id)
-        self._assert_ontap_snaps_present(new, "after revert")
-        self._start_vm(vm.id)
-        self._assert_marker(token_a, disk=disk,
-                            msg="after revert (write after snapshot was %s)" % token_b)
 
     # ==================================================================
     # Test steps
@@ -796,27 +183,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
           - Pool reaches 'Up' state in CloudStack
           - ONTAP: FlexVol is created and online
         """
-        pool = self._create_pool()
-        self.__class__.pool = pool
-        self.__class__.pool_db_id = tcu.get_db_id(
-            self.dbConnection, "storage_pool", pool.id
-        )
-
-        self.assertEqual(
-            pool.state, "Up",
-            "Pool state should be 'Up', got '%s'" % pool.state
-        )
-
-        ontap_vol = self.ontap.get_volume(pool.name)
-        self.assertIsNotNone(
-            ontap_vol,
-            "ONTAP FlexVol not created for pool '%s'" % pool.name
-        )
-        self.assertEqual(
-            ontap_vol.get("state"), "online",
-            "ONTAP FlexVol should be 'online', got '%s'"
-            % ontap_vol.get("state")
-        )
+        self.step_01_create_pool()
 
     # ------------------------------------------------------------------
     # Step 02 - Create CloudStack data volume on ONTAP pool
@@ -830,29 +197,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
           - Volume is created and in 'Allocated' or 'Ready' state
           - ONTAP: FlexVol remains online
         """
-        self.assertIsNotNone(self.__class__.pool,
-                             "Pool absent — test_01 must pass first")
-
-        pool = self.__class__.pool
-        vol = self._create_volume(pool.id)
-        self.__class__.volume = vol
-        self.assertIsNotNone(vol, "createVolume returned None")
-
-        vol_state = self._volume_state(vol.id)
-        self.assertIn(
-            vol_state.lower(), ("allocated", "ready"),
-            "Volume should be 'Allocated' or 'Ready', got '%s'" % vol_state
-        )
-
-        ontap_vol = self.ontap.get_volume(pool.name)
-        self.assertIsNotNone(
-            ontap_vol,
-            "ONTAP FlexVol disappeared after data volume creation"
-        )
-        self.assertEqual(
-            ontap_vol.get("state"), "online",
-            "ONTAP FlexVol should still be 'online' after volume creation"
-        )
+        self.step_02_create_ontap_data_volume()
 
     # ------------------------------------------------------------------
     # Step 03 - Deploy a VM
@@ -869,39 +214,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
           - template_spool_ref for pool + template is Ready / DOWNLOADED
           - ONTAP: template cache file exists at the spool install_path
         """
-        self.assertIsNotNone(self.__class__.pool,
-                             "Pool absent — test_01 must pass first")
-        if self.__class__.template_id is None:
-            self.skipTest(
-                "No ready user KVM template available — "
-                "waiting for template download to complete"
-            )
-        self.assertIsNotNone(self.__class__.service_offering_id,
-                             "No service offering available — check setup")
-
-        cmd = deployVirtualMachineAPI.deployVirtualMachineCmd()
-        cmd.zoneid = self.zone.id
-        cmd.templateid = self.__class__.template_id
-        cmd.serviceofferingid = self.__class__.service_offering_id
-        cmd.account = self.account.name
-        cmd.domainid = self.domain.id
-        if self.__class__.network_id:
-            cmd.networkids = self.__class__.network_id
-
-        vm = self._deploy_vm(cmd)
-        self.assertIsNotNone(vm, "deployVirtualMachine returned None")
-        self.__class__.vm = vm
-
-        vm_obj = self._poll_vm_state(vm.id, "Running")
-        self.assertEqual(
-            vm_obj.state, "Running",
-            "VM should be 'Running', got '%s'" % vm_obj.state
-        )
-
-        pool = self.__class__.pool
-        self._assert_root_on_pool(vm.id, pool)
-        spool = self._wait_for_ready_spool_ref(self.__class__.pool_db_id)
-        self._assert_cache_on_ontap(pool, spool)
+        self.step_03_deploy_vm()
 
     # ------------------------------------------------------------------
     # Step 03a - Deploy a second VM — reuses the template cache
@@ -977,78 +290,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
           - ONTAP: NFS3 volume data file created in FlexVol after attach (lazy creation)
           - VM remains 'Running'
         """
-        if self.__class__.vm is None:
-            self.skipTest("VM not deployed — test_03 was skipped (no ready template)")
-        self.assertIsNotNone(self.__class__.volume,
-                             "Volume absent — test_02 must pass first")
-
-        vm = self.__class__.vm
-        vol = self.__class__.volume
-
-        cmd = attachVolumeAPI.attachVolumeCmd()
-        cmd.id = vol.id
-        cmd.virtualmachineid = vm.id
-        attached = self.apiClient.attachVolume(cmd)
-        self.assertIsNotNone(attached, "attachVolume returned None")
-
-        # On ONTAP/NFS shared storage CloudStack does not transition the volume
-        # state to 'In Use' — attachment is indicated by virtualmachineid being
-        # set on the volume record.  Poll on that field instead of state.
-        deadline = time.time() + 120
-        vol_vmid = None
-        while time.time() < deadline:
-            vols = self.apiClient.listVolumes(_list_vols_cmd(vol.id))
-            vol_vmid = getattr(vols[0], "virtualmachineid", None) if vols else None
-            if vol_vmid:
-                break
-            time.sleep(5)
-
-        self.assertEqual(
-            vol_vmid, vm.id,
-            "Volume should be attached to VM %s after attach, "
-            "got virtualmachineid=%s" % (vm.id, vol_vmid)
-        )
-
-        # VM must still be Running
-        vm_obj = self._poll_vm_state(vm.id, "Running", timeout=30)
-        self.assertEqual(vm_obj.state, "Running",
-                         "VM should still be 'Running' after volume attach")
-
-        # ONTAP FlexVol must remain online
-        pool = self.__class__.pool
-        ontap_vol = self.ontap.get_volume(pool.name)
-        self.assertIsNotNone(ontap_vol, "ONTAP FlexVol not found after attach")
-        self.assertEqual(
-            ontap_vol.get("state"), "online",
-            "ONTAP FlexVol should be 'online' after attach"
-        )
-
-        # ONTAP: NFS3 uses lazy file creation — the volume data file is
-        # materialised on the FlexVol only when CloudStack calls createAsync
-        # during attachVolume.  Verify that the file now exists.
-        files = self.ontap.list_files_in_volume(pool.name)
-        vol_file = next((f for f in files if vol.id in f), None)
-        self.assertIsNotNone(
-            vol_file,
-            "No data file matching volume UUID '%s' found in FlexVol '%s' "
-            "after attach; files present: %s" % (vol.id, pool.name, files)
-        )
-
-        volumes = self.apiClient.listVolumes(_list_vols_cmd(vol.id)) or []
-        self.assertTrue(volumes, "Attached volume is not listed in CloudStack")
-        initial_size = int(volumes[0].size)
-        self.__class__.initial_volume_size = initial_size
-        self.__class__.target_volume_size = (
-            (initial_size // (1024 ** 3)) + 1
-        ) * (1024 ** 3)
-        self.__class__.volume_path = vol_file
-
-        backend_size = self._get_qcow2_virtual_size(pool.id, vol_file)
-        self.assertEqual(
-            backend_size, initial_size,
-            "Initial qcow2 virtual size should match the CloudStack volume size"
-        )
-
+        self.step_04_attach_volume_to_vm()
 
     # ------------------------------------------------------------------
     # Step 05 - Stop VM — export policy must be retained
@@ -1269,7 +511,6 @@ class TestOntapVMVolumeAttach(OntapTestBase):
             self.__class__.target_volume_size,
             "KVM data-disk capacity does not reflect the NFS3 resize")
 
-
     # ------------------------------------------------------------------
     # Step 09 - Guest SSH access for snapshot checks
     # ------------------------------------------------------------------
@@ -1284,136 +525,17 @@ class TestOntapVMVolumeAttach(OntapTestBase):
             through a port forward on the network's source-NAT IP
           - The DATA disk can be formatted, mounted and written
         """
-        vm = self._require_snapshot_vm(ssh=False)
-        if not self.__class__.network_id:
-            self.skipTest("Snapshot steps need an Advanced zone guest network for SSH")
-        pool_id = self.__class__.pool.id
-        root = self._root_volume(vm.id)
-        self.assertEqual(getattr(root, "storageid", None), pool_id,
-                         "ROOT volume is on '%s', not the ONTAP test pool"
-                         % getattr(root, "storage", None))
-        vols = self.apiClient.listVolumes(_list_vols_cmd(self.__class__.volume.id)) or []
-        self.assertTrue(vols and getattr(vols[0], "virtualmachineid", None) == vm.id,
-                        "DATA volume must be attached before the snapshot steps")
-
-        host, port, _ = open_ssh_port(self.apiClient, vm.id, self.__class__.network_id)
-        self.__class__.vm_ssh = (host, port)
-        token = new_token("ssh-access-test")
-        self._write_marker(token, disks=("ROOT", "DATA"))
-        self._assert_marker(token, disk="ROOT", msg="guest access")
-        self._assert_marker(token, disk="DATA", msg="guest access")
+        self.step_09_open_ssh_and_write_root_data_files()
 
     # ------------------------------------------------------------------
-    # Steps 08-12 - Volume snapshots
+    # Steps 10-13 - VM snapshots
     # ------------------------------------------------------------------
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_10_root_volume_snapshot_create(self):
-        """
-        VS-01: snapshot the ROOT volume of the running VM.
-        Verifies: state BackedUp; VM stays Running; one new FlexVol snapshot.
-        """
-        vm = self._require_snapshot_vm()
-        before = self._ontap_snap_names()
-        snap = self._take_volume_snapshot(self._root_volume(vm.id).id)
-        self.assertEqual(self._vm_state(vm.id), "Running")
-        self._assert_new_ontap_snaps(before, [snap], "volume", "ROOT volume snapshot")
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_11_data_volume_snapshot_create(self):
-        """
-        VS-03: snapshot the attached DATA volume.
-        The snapshot is kept for step 14.
-        Verifies: state BackedUp; VM stays Running; one new FlexVol snapshot.
-        """
-        vm = self._require_snapshot_vm()
-        token = new_token("data-s1")
-        self._write_marker(token, disks=("DATA",))
-        before = self._ontap_snap_names()
-        snap = self._take_volume_snapshot(self.__class__.volume.id)
-        self.assertEqual(self._vm_state(vm.id), "Running")
-        new = self._assert_new_ontap_snaps(before, [snap], "volume", "DATA volume snapshot")
-        self._keep_data_snapshot(snap, new, token)
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_12_volume_revert_running_vm_rejected(self):
-        """
-        VS-19: reverting a volume snapshot while the VM is Running fails.
-        Verifies: error says the Instance is not shut down; VM stays Running;
-        the FlexVol snapshot remains.
-        """
-        vm = self._require_snapshot_vm()
-        before = self._ontap_snap_names()
-        snap = self._take_volume_snapshot(self._root_volume(vm.id).id)
-        new = self._assert_new_ontap_snaps(before, [snap], "volume", "ROOT volume snapshot")
-        with self.assertRaises(Exception) as ctx:
-            Volume.revertToSnapshot(self.apiClient, snap.id)
-        self.assertIn("shutdown", str(ctx.exception).lower(),
-                      "Unexpected error: %s" % ctx.exception)
-        self.assertEqual(self._vm_state(vm.id), "Running")
-        self._assert_ontap_snaps_present(new, "after rejected revert")
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_13_root_volume_revert(self):
-        """
-        VS-11: write A, snapshot ROOT, write B, stop, revert, start.
-        Verifies: ROOT marker is A; the FlexVol snapshot survives the revert.
-        """
-        self._volume_revert_flow("ROOT")
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_14_data_volume_revert(self):
-        """
-        Take a second DATA snapshot, revert to the step 11 snapshot, then to
-        this later one, and delete both while the VM is still running.
-        Verifies:
-          - After revert to the older snapshot, the DATA marker is the step 11
-            token and the later snapshot is still listed
-          - After revert to the later snapshot, the DATA marker is that token
-          - Both snapshots and their FlexVol snapshots are gone; the VM stays
-            Running and the later marker is unchanged
-        """
-        vm = self._require_snapshot_vm()
-        older, token_older, ontap_older = self._adopt_kept_data_snapshot()
-        token_latest = new_token("data-s2")
-        self._write_marker(token_latest, disks=("DATA",))
-        before = self._ontap_snap_names()
-        latest = self._take_volume_snapshot(self.__class__.volume.id)
-        ontap_latest = self._assert_new_ontap_snaps(
-            before, [latest], "volume", "latest DATA snapshot")
-        self._write_marker(new_token("data-after-both"), disks=("DATA",))
-
-        self._stop_vm(vm.id)
-        Volume.revertToSnapshot(self.apiClient, older.id)
-        self._start_vm(vm.id)
-        self._assert_marker(token_older, disk="DATA",
-                            msg="after revert to the older snapshot")
-        self.assertTrue(
-            self._volume_snapshot_listed(latest.id),
-            "The later volume snapshot should still exist")
-        self._assert_ontap_snaps_present(
-            ontap_older | ontap_latest, "after revert to the older snapshot")
-
-        self._stop_vm(vm.id)
-        Volume.revertToSnapshot(self.apiClient, latest.id)
-        self._start_vm(vm.id)
-        self._assert_marker(token_latest, disk="DATA",
-                            msg="after revert to the latest snapshot")
-
-        self._delete_volume_snapshot_while_running(
-            vm, latest, ontap_latest, token_latest)
-        self._delete_volume_snapshot_while_running(
-            vm, older, ontap_older, token_latest)
-
-    # ------------------------------------------------------------------
-    # Steps 13-16 - VM snapshots
-    # ------------------------------------------------------------------
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_15_vm_snapshot_create_running(self):
+    def test_10_vm_snapshot_create_running(self):
         """
         VMS-01: VM snapshot of the running VM (ROOT + DATA on one FlexVol).
-        Writes before-s1, then snapshots. The snapshot is kept for step 17.
+        Writes before-s1, then snapshots. The snapshot is kept for step 12.
         Verifies: state Ready; VM stays Running; one new FlexVol snapshot.
         """
         vm = self._require_snapshot_vm()
@@ -1426,11 +548,11 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._keep_vm_snapshot(snap, new, "vm_snap_running")
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_16_vm_snapshot_create_stopped(self):
+    def test_11_vm_snapshot_create_stopped(self):
         """
         VMS-03: VM snapshot of the stopped VM.
         Writes before-s2 while Running, then stops and snapshots.
-        The snapshot is kept for step 17.
+        The snapshot is kept for step 12.
         Verifies: state Ready; VM stays Stopped; one new FlexVol snapshot.
         """
         vm = self._require_snapshot_vm()
@@ -1444,10 +566,10 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._keep_vm_snapshot(snap, new, "vm_snap_stopped")
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_17_vm_snapshot_s1_running_s2_stopped_revert(self):
+    def test_12_vm_snapshot_s1_running_s2_stopped_revert(self):
         """
         VMS-09 (NFS ROOT + NFS DATA on the same pool): revert to the running
-        snapshot from step 15, then to the stopped snapshot from step 16.
+        snapshot from step 10, then to the stopped snapshot from step 11.
         Verifies:
           - After revert to S1: ROOT and DATA hold before-s1
           - After revert to S2: ROOT and DATA hold before-s2
@@ -1481,7 +603,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
             vm, s2, self._ontap_names_for_snap(ontap_names, s2, "vm"), token_b)
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_18_vm_snapshot_duplicate_requests(self):
+    def test_13_vm_snapshot_duplicate_requests(self):
         """
         VMS-53: two VM snapshot requests for the same VM at the same time.
         A rejected request is retried on its own; one that already succeeded
@@ -1531,61 +653,19 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._assert_new_ontap_snaps(before, ok, "vm", "duplicate VM snapshot requests")
 
     # ------------------------------------------------------------------
-    # Steps 17-21 - Second VM on the same pool: isolation and concurrency
+    # Steps 14-16 - Second VM on the same pool: isolation and concurrency
     # ------------------------------------------------------------------
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_19_deploy_second_vm(self):
+    def test_14_deploy_second_vm(self):
         """
         Deploy a second VM whose ROOT disk is on the same ONTAP pool.
         Verifies: VM Running; ROOT on the test pool; SSH works.
         """
-        self._require_snapshot_vm()
-        cmd = deployVirtualMachineAPI.deployVirtualMachineCmd()
-        cmd.zoneid = self.zone.id
-        cmd.templateid = self.__class__.template_id
-        cmd.serviceofferingid = self.__class__.service_offering_id
-        cmd.account = self.account.name
-        cmd.domainid = self.domain.id
-        cmd.networkids = self.__class__.network_id
-        vm2 = self.apiClient.deployVirtualMachine(cmd)
-        self.__class__.vm2 = vm2
-        self._poll_vm_state(vm2.id, "Running", timeout=900)
-        root = self._root_volume(vm2.id)
-        self.assertEqual(getattr(root, "storageid", None), self.__class__.pool.id,
-                         "Second VM ROOT is not on the ONTAP test pool")
-        host, port, _ = open_ssh_port(self.apiClient, vm2.id, self.__class__.network_id)
-        self.__class__.vm2_ssh = (host, port)
-        token = new_token("second-vm-ssh-access-test")
-        self._write_marker(token, which="vm2")
-        self._assert_marker(token, which="vm2", msg="second VM access")
+        self.step_19_deploy_second_vm()
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_20_volume_revert_leaves_other_vm_untouched(self):
-        """
-        VS-28: two VMs on one FlexVol; revert VM-A's ROOT to its snapshot.
-        Verifies: VM-A is back at its snapshot; VM-B keeps data written after it.
-        """
-        vm = self._require_snapshot_vm()
-        self._require_second_vm()
-        a1 = new_token("vm-a-before-snapshot")
-        a2 = new_token("vm-a-after-snapshot")
-        b1 = new_token("vm-b-before-snapshot")
-        b2 = new_token("vm-b-after-snapshot")
-        self._write_marker(a1)
-        self._write_marker(b1, which="vm2")
-        snap = self._take_volume_snapshot(self._root_volume(vm.id).id)
-        self._write_marker(a2)
-        self._write_marker(b2, which="vm2")
-
-        self._stop_vm(vm.id)
-        Volume.revertToSnapshot(self.apiClient, snap.id)
-        self._start_vm(vm.id)
-        self._assert_marker(a1, msg="VM-A after revert")
-        self._assert_marker(b2, which="vm2", msg="VM-B after VM-A's revert")
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_21_concurrent_vm_snapshots_two_vms(self):
+    def test_15_concurrent_vm_snapshots_two_vms(self):
         """
         VMS-54: VM snapshots on two VMs of the same NFS pool at the same time.
         Verifies: both Ready and owned by their VMs; two distinct new FlexVol
@@ -1611,41 +691,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._assert_new_ontap_snaps(before, [snap_a, snap_b], "vm", "concurrent VM snapshots")
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_22_concurrent_volume_snapshot_and_revert(self):
-        """
-        Volume snapshot of VM-A's ROOT while VM-B's ROOT reverts, at the same time.
-        A rejected snapshot or revert is retried on its own.
-        Verifies: VM-A snapshot BackedUp with its own FlexVol snapshot; VM-B is
-        back at its snapshot; VM-A data unchanged.
-        """
-        vm = self._require_snapshot_vm()
-        vm2 = self._require_second_vm()
-        a1 = new_token("vm-a-current-data")
-        b1 = new_token("vm-b-before-snapshot")
-        b2 = new_token("vm-b-after-snapshot")
-        self._write_marker(a1)
-        self._write_marker(b1, which="vm2")
-        snap_b = self._take_volume_snapshot(self._root_volume(vm2.id).id)
-        self._write_marker(b2, which="vm2")
-        self._stop_vm(vm2.id)
-        before = self._ontap_snap_names()
-        root_a = self._root_volume(vm.id).id
-
-        snap_a = _snapshot_and_revert_with_retry(
-            lambda: Snapshot.create(self.apiClient, root_a,
-                                    account=self.account.name, domainid=self.domain.id),
-            lambda: Volume.revertToSnapshot(self.apiClient, snap_b.id),
-        )
-        self._volume_snapshot_ids.append(snap_a.id)
-        self.assertEqual(snap_a.state, "BackedUp")
-        self._assert_new_ontap_snaps(before, [snap_a], "volume", "VM-A snapshot during VM-B revert")
-
-        self._start_vm(vm2.id)
-        self._assert_marker(b1, which="vm2", msg="VM-B after revert")
-        self._assert_marker(a1, msg="VM-A during VM-B revert")
-
-    @attr(tags=[TAG], required_hardware=True)
-    def test_23_concurrent_vm_snapshot_and_revert(self):
+    def test_16_concurrent_vm_snapshot_and_revert(self):
         """
         VM snapshot of VM-A while VM-B reverts to its VM snapshot, at the same time.
         A rejected snapshot or revert is retried on its own.
@@ -1678,11 +724,11 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._assert_marker(a1, msg="VM-A during VM-B revert")
 
     # ------------------------------------------------------------------
-    # Step 24 - Detach ONTAP data volume from the VM
+    # Step 17 - Detach ONTAP data volume from the VM
     # ------------------------------------------------------------------
 
     @attr(tags=["vm_volume_workflow"], required_hardware=True)
-    def test_24_detach_volume_from_vm(self):
+    def test_17_detach_volume_from_vm(self):
         """
         Detach the ONTAP data volume from the running VM.
         Verifies:
@@ -1767,11 +813,11 @@ class TestOntapVMVolumeAttach(OntapTestBase):
     # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
-    # Step 25 - Grow detached data volume
+    # Step 18 - Grow detached data volume
     # ------------------------------------------------------------------
 
     @attr(tags=["vm_volume_workflow"], required_hardware=True)
-    def test_25_grow_detached_volume(self):
+    def test_18_grow_detached_volume(self):
         """Grow the materialized qcow2 after it has been detached."""
         self.assertIsNotNone(self.__class__.volume,
                              "Volume absent — test_02 must pass first")
@@ -1792,11 +838,11 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self.__class__.target_volume_size = detached_target
 
     # ------------------------------------------------------------------
-    # Step 26 - Destroy the second VM while it still has a VM snapshot
+    # Step 19 - Destroy the second VM while it still has a VM snapshot
     # ------------------------------------------------------------------
 
     @attr(tags=["vm_volume_workflow"], required_hardware=True)
-    def test_26_destroy_vm_with_vm_snapshot(self):
+    def test_19_destroy_vm_with_vm_snapshot(self):
         """
         VMS-38: destroy (expunge) the second VM while it still has a VM snapshot.
         Verifies: destroy succeeds; the VM snapshot is no longer listed; its
@@ -1824,11 +870,11 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._wait_ontap_snaps_gone(new)
 
     # ------------------------------------------------------------------
-    # Step 27 - Destroy VM, delete volume, delete pool
+    # Step 20 - Destroy VM, delete volume, delete pool
     # ------------------------------------------------------------------
 
     @attr(tags=["vm_volume_workflow"], required_hardware=True)
-    def test_27_destroy_vm_and_cleanup(self):
+    def test_20_destroy_vm_and_cleanup(self):
         """
         Destroy the VM, delete the ONTAP data volume, enter maintenance,
         then force-delete the pool.
@@ -1842,106 +888,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
           - ONTAP: FlexVol is deleted after pool removal
           - ONTAP: Export policy is removed after pool removal
         """
-        self.assertIsNotNone(self.__class__.pool,
-                             "Pool absent — test_01 must pass first")
-
-        self._destroy_second_vm()
-        vm = self.__class__.vm
-        vol = self.__class__.volume
-        pool = self.__class__.pool
-        pool_name = pool.name
-
-        # Stop VM if still running
-        if vm is not None:
-            vms = self.apiClient.listVirtualMachines(_list_vms_cmd(vm.id))
-            current_state = vms[0].state.lower() if vms else "unknown"
-            if current_state not in ("stopped", "destroyed",
-                                     "expunging", "error"):
-                stop_cmd = stopVirtualMachineAPI.stopVirtualMachineCmd()
-                stop_cmd.id = vm.id
-                self.apiClient.stopVirtualMachine(stop_cmd)
-                self._poll_vm_state(vm.id, "Stopped", timeout=300)
-
-            dest_cmd = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
-            dest_cmd.id = vm.id
-            dest_cmd.expunge = True
-            self.apiClient.destroyVirtualMachine(dest_cmd)
-            self.__class__.vm = None
-
-            spool = self._assert_single_ready_spool_ref(
-                self.__class__.pool_db_id)
-            self._assert_cache_on_ontap(pool, spool)
-
-        # Delete the ONTAP data volume
-        if vol is not None:
-            vol_id = vol.id
-            cmd = deleteVolumeAPI.deleteVolumeCmd()
-            cmd.id = vol_id
-            self.apiClient.deleteVolume(cmd)
-            self.__class__.volume = None
-
-            # ONTAP: NFS3 volume data file must be removed from the FlexVol
-            # after deleteVolume (CloudStack/libvirt deletes the file from the
-            # NFS mount as part of the destroy workflow).
-            files = self.ontap.list_files_in_volume(pool_name)
-            vol_file = next((f for f in files if vol_id in f), None)
-            self.assertIsNone(
-                vol_file,
-                "Volume data file for '%s' should be gone from FlexVol '%s' "
-                "after deleteVolume; files still present: %s"
-                % (vol_id, pool_name, files)
-            )
-
-        # Enter maintenance then delete the pool
-        maint_cmd = enableStorageMaintenance.enableStorageMaintenanceCmd()
-        maint_cmd.id = pool.id
-        self.apiClient.enableStorageMaintenance(maint_cmd)
-        self._poll_pool_state(pool.id, "Maintenance", timeout=120)
-
-        # forced=True: the template cache (template_spool_ref) is still on
-        # the pool — it is only reclaimed by storage GC or pool deletion.
-        self._delete_pool(pool.id, forced=True)
-        self.__class__.pool = None
-
-        # CloudStack: pool must be gone
-        try:
-            remaining = list_storage_pools(self.apiClient, id=pool.id)
-        except Exception:
-            remaining = None
-        self.assertFalse(remaining,
-                         "Pool still listed in CloudStack after deletion")
-
-        # ONTAP: FlexVol must be deleted
-        ontap_vol = self.ontap.get_volume(pool_name)
-        self.assertIsNone(
-            ontap_vol,
-            "ONTAP FlexVol '%s' still exists after pool deletion" % pool_name
-        )
-
-        # ONTAP: Export policy must be removed
-        ep_name = "cs-%s-%s" % (self.svm_name, pool_name)
-        ep = self.ontap.get_export_policy(ep_name)
-        self.assertIsNone(
-            ep,
-            "ONTAP export policy '%s' still exists after pool deletion"
-            % ep_name
-        )
-
-
-# ---------------------------------------------------------------------------
-# Module-level helpers (used in tearDownClass and test helpers)
-# ---------------------------------------------------------------------------
-
-def _list_vms_cmd(vm_id):
-    cmd = listVirtualMachinesAPI.listVirtualMachinesCmd()
-    cmd.id = vm_id
-    return cmd
-
-
-def _list_vols_cmd(vol_id):
-    cmd = listVolumesAPI.listVolumesCmd()
-    cmd.id = vol_id
-    return cmd
+        self.step_27_destroy_vm_and_cleanup()
 
 
 def _run_concurrent(*callables):
@@ -1963,22 +910,6 @@ def _run_concurrent(*callables):
     for thread in threads:
         thread.join()
     return results
-
-
-def _is_rejected(exc):
-    """True when CloudStack or ONTAP refused the call because another one was in progress."""
-    text = str(exc).lower()
-    return any(token in text for token in (
-        "internal error",
-        "failed to create snapshot",
-        "failed to create instance snapshot",
-        "failed to revert",
-        "another operation",
-        "other active",
-        "try again later",
-        "in progress",
-        "busy",
-    ))
 
 
 def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=3, pause=15):
@@ -2019,14 +950,3 @@ def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=3, pause=15
     raise AssertionError(
         "Snapshot-while-revert failed after %d attempt(s): %s"
         % (attempt, last_errors))
-
-
-def _wait_for_vm_state(api_client, vm_id, target_state, timeout=120,
-                       interval=5):
-    """Blocking wait for a VM to reach target_state (used in tearDownClass)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        vms = api_client.listVirtualMachines(_list_vms_cmd(vm_id))
-        if vms and vms[0].state.lower() == target_state.lower():
-            return
-        time.sleep(interval)
