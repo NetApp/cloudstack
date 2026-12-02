@@ -58,7 +58,7 @@ test/integration/plugins/ontap/
 │   │   ├── test_volume_lifecycle.py      # Volume create/delete/negative-delete
 │   │   └── test_snapshot_to_volume.py    # Create volumes from snapshots of a running VM, attach, rejects
 │   ├── instance/
-│   │   └── test_vm_volume_attach.py      # Pool + volume + VM + resize, volume/VM snapshots, attach/detach + template cache
+│   │   └── test_vm_volume_attach.py      # Pool + volume + VM + resize, snapshots, attach/detach + template cache
 │   └── template/
 │       ├── test_snapshot_to_template.py     # Create templates from snapshots, deploy VMs from them
 │       └── test_template_cache_negative.py  # Template-cache boundary cases
@@ -72,7 +72,7 @@ test/integration/plugins/ontap/
     │   ├── test_volume_lifecycle.py      # LUN create/delete/negative-delete + create volume from snapshot
     │   └── test_snapshot_to_volume.py    # Create volumes from snapshots of a running VM, attach, rejects
     ├── instance/
-    │   └── test_vm_volume_attach.py      # Pool + LUN + VM + resize, volume/VM snapshots, LUN-map lifecycle + template cache
+    │   └── test_vm_volume_attach.py      # Pool + LUN + VM + resize, snapshots, LUN-map lifecycle + template cache
     └── template/
         ├── test_snapshot_to_template.py     # Create templates from snapshots, deploy VMs from them
         └── test_template_cache_negative.py  # Template-cache boundary cases
