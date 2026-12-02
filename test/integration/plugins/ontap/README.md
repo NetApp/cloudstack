@@ -46,7 +46,7 @@ test/integration/plugins/ontap/
 ├── guest_ssh.py                  # Guest SSH (paramiko) for the VM workflow suites
 ├── setup_env.sh                  # venv: Marvin plus requirements.txt
 ├── requirements.txt              # setuptools, pyvmomi, paramiko pins
-├── TEST_CASES.md                 # Full test case reference table (214 tests)
+├── TEST_CASES.md                 # Full test case reference table (228 tests)
 ├── README.md                     # This file
 │
 ├── nfs3/
@@ -386,7 +386,7 @@ another ONTAP pool is present.
 | NFS3 Pool with Volumes | `nfs3/pool/test_pool_with_volumes.py` | 12 | Lifecycle with a live volume, deletion with a pre-deleted FlexVol or export policy, and host cases for an inactive libvirt pool, a read-only NFS mount, and a deleted mount point |
 | NFS3 Zone-Scoped Pool | `nfs3/pool/test_zone_scoped_pool.py` | 5 | Zone-scoped pool create, grow and shrink with CloudStack/ONTAP/KVM verification, disable, enable, and delete |
 | NFS3 Volume Lifecycle | `nfs3/volume/test_volume_lifecycle.py` | 5 | Volume is metadata-only; FlexVol unchanged on delete |
-| NFS3 VM + Volume Attach | `nfs3/instance/test_vm_volume_attach.py` | 22 | Full VM lifecycle with stopped-VM qcow2 grow, guest SSH and VM snapshots; ROOT on tagged pool seeds/reuses template cache, which survives VM delete |
+| NFS3 VM + Volume Attach | `nfs3/instance/test_vm_volume_attach.py` | 29 | Full VM lifecycle with stopped-VM qcow2 grow, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses template cache, which survives VM delete |
 | NFS3 Snapshot to Volume | `nfs3/volume/test_snapshot_to_volume.py` | 22 | Own VM setup, then volume snapshot and revert (VM-A and VM-B), volumes created from ROOT and DATA snapshots: attach, move between VMs, independence from the source, rejects (offering, missing snapshot, disabled or second pool, missing metadata), delete-during-create |
 | NFS3 Snapshot to Template | `nfs3/template/test_snapshot_to_template.py` | 16 | Own setup (pool, data volume, VM) then templates created from ROOT and DATA snapshots: deploy from them, expunged source, attributes, rejects |
 | NFS3 Template Cache Negative | `nfs3/template/test_template_cache_negative.py` | 3 | Tag mismatch; undersized pool; out-of-band cache delete |
@@ -394,7 +394,7 @@ another ONTAP pool is present.
 | iSCSI Pool with Volumes | `iscsi/pool/test_pool_with_volumes.py` | 13 | Lifecycle with a live LUN, deletion with a pre-deleted FlexVol or igroups, maintenance with pre-deleted LUN maps, and host cases for a logged-out iSCSI session, an existing session during volume delete, and a replaced by-path symlink |
 | iSCSI Zone-Scoped Pool | `iscsi/pool/test_zone_scoped_pool.py` | 5 | Zone-scoped pool create, grow and shrink with CloudStack/ONTAP verification, disable, enable, and delete |
 | iSCSI Volume Lifecycle | `iscsi/volume/test_volume_lifecycle.py` | 5 | LUN created per CS volume; LUN removed on delete |
-| iSCSI VM + Volume Attach | `iscsi/instance/test_vm_volume_attach.py` | 22 | Full VM lifecycle; stopped-VM LUN grow, LUN-map checks, guest SSH and VM snapshots; ROOT on tagged pool seeds/reuses `cs_tmpl_*` LUN cache |
+| iSCSI VM + Volume Attach | `iscsi/instance/test_vm_volume_attach.py` | 29 | Full VM lifecycle; stopped-VM LUN grow, LUN-map checks, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses `cs_tmpl_*` LUN cache |
 | iSCSI Snapshot to Volume | `iscsi/volume/test_snapshot_to_volume.py` | 23 | Own VM setup, then volume snapshot and revert (VM-A and VM-B), volumes created from ROOT and DATA snapshots: attach, move between VMs, independence from the source, rejects (offering, missing snapshot, disabled or second pool, missing metadata, duplicate name), delete-during-create |
 | iSCSI Snapshot to Template | `iscsi/template/test_snapshot_to_template.py` | 16 | Own setup (pool, data volume, VM) then templates created from ROOT and DATA snapshots: deploy from them, expunged source, attributes, rejects |
 | iSCSI Template Cache Negative | `iscsi/template/test_template_cache_negative.py` | 3 | Tag mismatch; undersized pool; out-of-band cache delete |
@@ -413,7 +413,7 @@ For the goal, dependencies, and exact success criteria of every individual test,
 | `Lost connection to MySQL` | MySQL not accepting remote connections | Enable remote MySQL access (see Prerequisites §3) |
 | `sh: python: command not found` (repeated) | Marvin internal call — harmless on macOS | Ignore; Marvin Init still succeeds |
 | Pool state never reaches `Maintenance` | KVM agent not responding | Check `cloudstack-agent` on KVM host; verify host is connected in CloudStack UI |
-| iSCSI `test_17` error 530 | KVM guest does not ACK SCSI hot-unplug | Detach of the data LUN from a running VM; see TEST_CASES.md Suite 10 `test_17_detach_volume_from_vm` |
+| iSCSI `test_24` error 530 | KVM guest does not ACK SCSI hot-unplug | Detach of the data LUN from a running VM; see TEST_CASES.md Suite 10 `test_24_detach_volume_from_vm` |
 | ONTAP REST `401 Unauthorized` | Wrong credentials in `ontap.cfg` | Verify `username`/`password` under `ontap` section |
 | `ISCSI protocol is not enabled on SVM` / many pool tests EXCEPTION then FAIL | SVM iSCSI service off or no `data_iscsi` LIF | Enable iSCSI on the SVM and assign `default-data-iscsi` (or `default-data-blocks`) to at least one data LIF; `run_tests.sh` now fails this check before Marvin starts |
 | `No ready KVM user template available` | Template still downloading | Re-run `setup_zone` (step 12 waits for template readiness); or wait in CloudStack UI |
