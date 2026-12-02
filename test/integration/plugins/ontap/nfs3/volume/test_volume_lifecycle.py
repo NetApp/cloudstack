@@ -164,6 +164,8 @@ class TestOntapNFS3VolumeLifecycle(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = nfs3_cfg.get("storagePoolTags", "ontap-nfs3")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,

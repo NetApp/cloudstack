@@ -185,7 +185,6 @@ not the change.
 ```bash
 export PYTHONPATH=test/integration/plugins/ontap:${PYTHONPATH:-}
 export PYTHONUNBUFFERED=1
-export ONTAP_MIGRATION_KEEP_POOLS=1   # reuse Up ONTAP pools; omit to recreate
 
 bash test/integration/plugins/ontap/run_tests.sh live_storage
 bash test/integration/plugins/ontap/run_tests.sh stopped_vm
@@ -325,4 +324,4 @@ If a Marvin failure is an implementation bug:
 2. Ask before editing Java unless already approved this session.
 3. After agent-side Java: DEB install on **both** KVM hosts; jetty restart
    only if management code changed.
-4. Re-run the failing Marvin tag with `ONTAP_MIGRATION_KEEP_POOLS=1`.
+4. Re-run the failing Marvin tag.

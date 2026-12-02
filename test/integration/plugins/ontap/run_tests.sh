@@ -344,19 +344,14 @@ check_ontap_prereqs() {
 }
 
 run_migration_suites() {
-    local entry label tag file index last_index
-    last_index=$((${#MIGRATION_SUITES[@]} - 1))
+    local entry label tag file index
     for index in "${!MIGRATION_SUITES[@]}"; do
         entry="${MIGRATION_SUITES[$index]}"
         IFS='|' read -r label tag file <<< "$entry"
-        if [[ "$index" -lt "$last_index" ]]; then
-            export ONTAP_MIGRATION_KEEP_POOLS=1
-        else
-            unset ONTAP_MIGRATION_KEEP_POOLS
-        fi
+        # Every suite removes what it created when its last case ends, so
+        # nothing is carried over to the next suite.
         run_group "$label" "$tag" "$file"
     done
-    unset ONTAP_MIGRATION_KEEP_POOLS
 }
 
 run_protocol_batch() {

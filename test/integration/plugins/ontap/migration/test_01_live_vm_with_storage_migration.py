@@ -162,6 +162,9 @@ class TestOntapLiveVmWithStorageMigration(OntapMigrationTestBase):
         self._assert_live_host_state(
             vm, old_host_id, host, volumes, protocol
         )
+        # Catches a domain paused on a disk error, which CloudStack still
+        # reports as Running.
+        self._assert_domain_healthy(host, vm, volumes)
         self.assertEqual(host.clusterid, dest_cluster_id)
         self.assertNotEqual(host.id, old_host_id)
         return self._get_vm(vm.id), dest_pool

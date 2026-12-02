@@ -142,6 +142,7 @@ class TestOntapVolumeMigration(OntapMigrationTestBase):
         self._assert_offline_host_state(
             protocol, destination_pool, volumes=[current]
         )
+        self._assert_volume_image_usable(protocol, destination_pool, current)
 
     def _root_volume(self, vm):
         roots = [
@@ -191,6 +192,9 @@ class TestOntapVolumeMigration(OntapMigrationTestBase):
         )
         self._assert_offline_host_state(
             protocol, destination_pool, vm=vm, volumes=[current]
+        )
+        self._assert_offline_vm_usable(
+            vm, protocol, destination_pool, self._vm_volumes(vm.id)
         )
         return self._get_vm(vm.id), current
 
@@ -502,6 +506,7 @@ class TestOntapVolumeMigration(OntapMigrationTestBase):
         self._assert_volume_qos(
             volume, protocol, destination, miniops, maxiops
         )
+        self._assert_volume_image_usable(protocol, destination, volume)
 
     def _attached_qos_leaves_root(self, protocol):
         vm = self._prepare_qos_vm(
@@ -523,6 +528,9 @@ class TestOntapVolumeMigration(OntapMigrationTestBase):
         self._assert_volume_qos(data, protocol, destination, 200, 800)
         self.assertEqual(self._get_volume(root.id).storageid, source.id)
         self._assert_volume_qos(root, protocol, source, 100, 500)
+        self._assert_offline_vm_usable(
+            vm, protocol, destination, self._vm_volumes(vm.id)
+        )
 
     @attr(tags=["ontap_migration", "volume_migration"],
           required_hardware=True)
@@ -563,3 +571,4 @@ class TestOntapVolumeMigration(OntapMigrationTestBase):
             source_pool=self.__class__.default_pool,
         )
         self._assert_volume_qos(volume, "NFS3", destination, 100, 500)
+        self._assert_volume_image_usable("NFS3", destination, volume)

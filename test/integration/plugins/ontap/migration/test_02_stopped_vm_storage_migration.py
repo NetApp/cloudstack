@@ -162,6 +162,7 @@ class TestOntapStoppedVmStorageMigration(OntapMigrationTestBase):
         self._assert_offline_host_state(
             protocol, destination, vm=vm, volumes=migrated
         )
+        self._assert_offline_vm_usable(vm, protocol, destination, migrated)
         return destination
 
     def _destination_objects(self, protocol, pool, volumes):
@@ -340,6 +341,7 @@ class TestOntapStoppedVmStorageMigration(OntapMigrationTestBase):
             source_pool=source,
         )
         self._assert_vm_qos(vm, protocol, pool, root_iops, data_iops)
+        self._assert_offline_vm_usable(vm, protocol, pool, volumes)
 
     @attr(tags=["ontap_migration", "stopped_vm"], required_hardware=True)
     def test_16_nfs3_qos_default_primary_to_cluster(self):

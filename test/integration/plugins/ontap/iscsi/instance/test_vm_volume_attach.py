@@ -1071,14 +1071,10 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
 
             # ONTAP: per-host igroups must be deleted by the pool force-delete
             for host in self.cluster_hosts:
-                iqn = getattr(host, "storageurl", None)
+                iqn = self.host_iqn(host)
                 if not iqn or not iqn.startswith("iqn."):
                     continue
-                short = host.name.split(".")[0]
-                igroup_name = "cs_%s_%s" % (
-                    self.svm_name,
-                    re.sub(r"[^a-zA-Z0-9_-]", "_", short),
-                )
+                igroup_name = self._igroup_name(host.id)
                 igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
                 self.assertIsNone(
                     igroup,

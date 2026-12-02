@@ -22,6 +22,7 @@ the ONTAP pool scopes and cluster attachments requested by each suite.
 """
 
 import base64
+import json
 import logging
 import os
 import random
@@ -41,6 +42,7 @@ from marvin.cloudstackAPI import (
     deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyRouter as destroyRouterAPI,
+    destroyVolume as destroyVolumeAPI,
     destroySystemVm as destroySystemVmAPI,
     destroyVirtualMachine as destroyVirtualMachineAPI,
     listClusters as listClustersAPI,
@@ -62,11 +64,14 @@ from marvin.lib.base import DiskOffering, Host, ServiceOffering, StoragePool
 from marvin.lib.common import list_storage_pools
 from marvin.sshClient import SshClient
 
+from helpers import residue_cleanup
+
 from ontap_test_base import (
     OntapRestClient,
     OntapTestBase,
     _parse_pool_details,
     get_datacenter_config,
+    ensure_unique_iscsi_initiators,
     get_ready_hosts,
     is_configured,
     list_kvm_templates,
@@ -81,6 +86,10 @@ DISK_SOURCE_RE = re.compile(
 
 class OntapMigrationTestBase(OntapTestBase):
     """Common setup, resource creation, assertions, and force cleanup."""
+
+    # The first deploy onto a new ONTAP pool copies the template there first.
+    # On a slow storage path that took about 196s, so 180s was too short.
+    DEPLOY_TIMEOUT_SEC = 900
 
     config_data = None
     template_id = None
@@ -99,6 +108,19 @@ class OntapMigrationTestBase(OntapTestBase):
 
     @classmethod
     def setUpClass(cls):
+        """Set up the file. If that fails or skips, clean up what exists.
+
+        unittest never calls tearDownClass when setUpClass raises, so the
+        account and anything else created so far would stay behind.
+        """
+        try:
+            cls._set_up_class_body()
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def _set_up_class_body(cls):
         super(OntapMigrationTestBase, cls).setUpClass()
         testclient = super(
             OntapMigrationTestBase, cls
@@ -142,6 +164,7 @@ class OntapMigrationTestBase(OntapTestBase):
             cls.hosts_by_cluster.setdefault(host.clusterid, []).append(host)
         cls._validate_host_topology(host_requirements)
         cls._validate_host_credentials()
+        cls._ensure_unique_host_iqns()
         if host_requirements.get("live_migration"):
             cls._prepare_live_migration_hosts()
         other_cluster_ids = [
@@ -158,27 +181,23 @@ class OntapMigrationTestBase(OntapTestBase):
         cls.service_offerings = {}
         cls.disk_offerings = {}
         cls.qos_disk_offerings = {}
-        try:
-            cls.default_pool = cls._find_default_primary_pool()
-            cls.ontap_pools = cls._ensure_migration_pools()
-            logger.info(
-                "Migration pool matrix: DefaultPrimary=%s, NFS3=%s, ISCSI=%s",
-                cls.default_pool.name,
-                {
-                    key: [pool.name for pool in pools]
-                    for key, pools in cls.ontap_pools["NFS3"].items()
-                },
-                {
-                    key: [pool.name for pool in pools]
-                    for key, pools in cls.ontap_pools["ISCSI"].items()
-                },
-            )
-            cls.template_id = cls._find_template()
-            cls.network_id = cls._find_or_create_network()
-            cls._ensure_disk_offerings()
-        except Exception:
-            cls.tearDownClass()
-            raise
+        cls.default_pool = cls._find_default_primary_pool()
+        cls.ontap_pools = cls._ensure_migration_pools()
+        logger.info(
+            "Migration pool matrix: DefaultPrimary=%s, NFS3=%s, ISCSI=%s",
+            cls.default_pool.name,
+            {
+                key: [pool.name for pool in pools]
+                for key, pools in cls.ontap_pools["NFS3"].items()
+            },
+            {
+                key: [pool.name for pool in pools]
+                for key, pools in cls.ontap_pools["ISCSI"].items()
+            },
+        )
+        cls.template_id = cls._find_template()
+        cls.network_id = cls._find_or_create_network()
+        cls._ensure_disk_offerings()
 
     @classmethod
     def _host_requirements(cls):
@@ -204,10 +223,12 @@ class OntapMigrationTestBase(OntapTestBase):
             if resource_state in ("maintenance", "errorinmaintenance"):
                 Host.cancelMaintenance(cls.apiClient, host.id)
             elif resource_state != "enabled":
+                # updateHost has no resourcestate parameter; the
+                # allocationstate parameter is what enables a host.
                 Host.update(
                     cls.apiClient,
                     id=host.id,
-                    resourcestate="Enabled",
+                    allocationstate="Enable",
                 )
             host_state = str(getattr(host, "state", "")).lower()
             if host_state in ("alert", "disconnected", "down"):
@@ -758,6 +779,42 @@ class OntapMigrationTestBase(OntapTestBase):
             raise RuntimeError(
                 "ontap.cfg has no SSH credentials for KVM hosts: %s"
                 % ", ".join(sorted(missing))
+            )
+
+    @classmethod
+    def _ensure_unique_host_iqns(cls):
+        """Hosts cloned from one image share one iSCSI initiator name.
+
+        ONTAP then drops sessions and refuses LUN maps. Make the names
+        unique before any iSCSI pool or VM is created.
+        """
+
+        def wait_host_up(host, timeout=300):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                listed = Host.list(cls.apiClient, id=host.id) or []
+                if listed and str(listed[0].state) == "Up":
+                    return
+                time.sleep(5)
+            raise RuntimeError(
+                "Host %s did not return to Up after its agent restart"
+                % host.name
+            )
+
+        changed = ensure_unique_iscsi_initiators(
+            cls.ready_hosts,
+            cls._ssh_output,
+            wait_host_up=wait_host_up,
+            ontap=cls.ontap,
+            svm_name=cls.svm_name,
+            igroup_name=cls._igroup_name,
+        )
+        if changed:
+            cls._host_iqn_cache.clear()
+            cls._refresh_host_inventory()
+            logger.info(
+                "Made host iSCSI initiator names unique: %s",
+                [(h.name, new) for h, _, new in changed],
             )
 
     @classmethod
@@ -1425,7 +1482,7 @@ class OntapMigrationTestBase(OntapTestBase):
             self.__class__.cluster.id
         )
         old_timeout = getattr(self.apiClient.connection, "asyncTimeout", 3600)
-        self.apiClient.connection.asyncTimeout = 180
+        self.apiClient.connection.asyncTimeout = self.DEPLOY_TIMEOUT_SEC
         try:
             vm = self.apiClient.deployVirtualMachine(cmd)
         finally:
@@ -1433,7 +1490,8 @@ class OntapMigrationTestBase(OntapTestBase):
             self._enable_hosts(disabled_hosts)
         if vm is None:
             raise RuntimeError(
-                "deployVirtualMachine did not finish within 180s"
+                "deployVirtualMachine did not finish within %ds"
+                % self.DEPLOY_TIMEOUT_SEC
             )
         self.__class__.created_vms.append(vm)
         return self._poll_vm(vm.id, "Running", timeout=120)
@@ -1656,9 +1714,11 @@ class OntapMigrationTestBase(OntapTestBase):
             volume.id, "virtualmachineid", vm.id, timeout=180
         )
 
-    def _stop_vm(self, vm):
+    def _stop_vm(self, vm, forced=False):
         cmd = stopVirtualMachineAPI.stopVirtualMachineCmd()
         cmd.id = vm.id
+        if forced:
+            cmd.forced = True
         self.apiClient.stopVirtualMachine(cmd)
         return self._poll_vm(vm.id, "Stopped")
 
@@ -1687,6 +1747,13 @@ class OntapMigrationTestBase(OntapTestBase):
         vms = self.apiClient.listVirtualMachines(cmd) or []
         self.assertTrue(vms, "VM %s was not found" % vm_id)
         return vms[0]
+
+    def _host_cluster_id(self, host_id):
+        """Cluster id of a host. listVirtualMachines has no clusterid."""
+        if not host_id:
+            return None
+        hosts = Host.list(self.apiClient, id=host_id, listall=True) or []
+        return hosts[0].clusterid if hosts else None
 
     def _get_volume(self, volume_id):
         cmd = listVolumesAPI.listVolumesCmd()
@@ -1777,18 +1844,15 @@ class OntapMigrationTestBase(OntapTestBase):
     def _igroup_name_for_host(cls, host):
         host_uuid = re.sub(
             r"[^a-zA-Z0-9_-]", "_",
-            str(getattr(host, "id", None) or getattr(host, "uuid", "")),
+            str(host.id),
         )
         return ("cs_%s_%s" % (host_uuid, cls.svm_name))[:96]
 
     @classmethod
     def _host_iqn(cls, host):
-        listed = Host.list(cls.apiClient, id=host.id, listall=True) or [host]
-        current = listed[0]
-        iqn = (
-            getattr(current, "storageurl", None)
-            or getattr(current, "StorageUrl", None)
-        )
+        # listHosts does not report the initiator IQN, so read it from
+        # the KVM host itself over SSH (OntapTestBase.host_iqn).
+        iqn = cls.host_iqn(host)
         if iqn and str(iqn).startswith("iqn."):
             return str(iqn)
         return None
@@ -1866,13 +1930,12 @@ class OntapMigrationTestBase(OntapTestBase):
             "vm": None if current_vm is None else (
                 current_vm.state,
                 current_vm.hostid,
-                getattr(current_vm, "clusterid", None),
+                self._host_cluster_id(current_vm.hostid),
             ),
             "volumes": {
                 volume.id: (
                     volume.storageid,
                     volume.path,
-                    str(getattr(volume, "format", "") or "").upper(),
                     getattr(volume, "virtualmachineid", None),
                     str(volume.state),
                 )
@@ -1918,7 +1981,7 @@ class OntapMigrationTestBase(OntapTestBase):
         vm_state = None if current_vm is None else (
             current_vm.state,
             current_vm.hostid,
-            getattr(current_vm, "clusterid", None),
+            self._host_cluster_id(current_vm.hostid),
         )
         self.assertEqual(vm_state, snapshot["vm"])
         for volume_id, expected in snapshot["volumes"].items():
@@ -1926,7 +1989,6 @@ class OntapMigrationTestBase(OntapTestBase):
             actual = (
                 volume.storageid,
                 volume.path,
-                str(getattr(volume, "format", "") or "").upper(),
                 getattr(volume, "virtualmachineid", None),
                 str(volume.state),
             )
@@ -2057,14 +2119,9 @@ class OntapMigrationTestBase(OntapTestBase):
                 expected_vm_id,
             )
             self.assertTrue(current.path)
-            expected_format = (
-                "QCOW2" if protocol.upper() == "NFS3" else "RAW"
-            )
-            reported_format = getattr(current, "format", None)
-            if reported_format:
-                self.assertEqual(
-                    str(reported_format).upper(), expected_format
-                )
+            # listVolumes does not report a format. The backend object
+            # check below confirms the file (NFS) or LUN (iSCSI) exists
+            # on ONTAP.
             self._assert_backend_object(protocol, pool, current)
             self._assert_destination_access(
                 protocol,
@@ -2545,8 +2602,289 @@ class OntapMigrationTestBase(OntapTestBase):
         for volume in current_volumes:
             self._assert_volume_not_referenced_on_hosts(volume)
 
+    # ------------------------------------------------------------------
+    # Post-migration usability checks. All run from the KVM host or ONTAP
+    # REST. None of them wait for the guest OS or SSH to come up.
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _domain_disk_report(cls, host, domain_name):
+        """Read domain state, block errors and per-disk info in one SSH call.
+
+        Returns {"state", "errors", "disks": {target: {"source",
+        "capacity", "rd_req"}}}.
+        """
+        domain = shlex.quote(domain_name)
+        command = (
+            "echo '---STATE---'; virsh domstate --reason %(d)s 2>&1; "
+            "echo '---ERRORS---'; virsh domblkerror %(d)s 2>&1; "
+            "echo '---LIST---'; virsh domblklist --details %(d)s 2>&1; "
+            "for t in $(virsh domblklist %(d)s 2>/dev/null "
+            "| awk 'NR>2 && $1 != \"\" {print $1}'); do "
+            "echo \"---DISK $t---\"; "
+            "virsh domblkinfo %(d)s $t 2>&1; "
+            "virsh domblkstat %(d)s $t 2>&1; "
+            "done"
+        ) % {"d": domain}
+        text = cls._ssh_output(host, command)
+        report = {"state": "", "errors": "", "disks": {}}
+        section = None
+        current = None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped == "---STATE---":
+                section = "state"
+                continue
+            if stripped == "---ERRORS---":
+                section = "errors"
+                continue
+            if stripped == "---LIST---":
+                section = "list"
+                continue
+            match = re.match(r"^---DISK (\S+)---$", stripped)
+            if match:
+                section = "disk"
+                current = match.group(1)
+                report["disks"].setdefault(current, {})
+                continue
+            if section == "state":
+                report["state"] += stripped + " "
+            elif section == "errors":
+                report["errors"] += stripped + " "
+            elif section == "list":
+                # Type Device Target Source
+                parts = stripped.split(None, 3)
+                if (len(parts) == 4 and parts[1] == "disk"
+                        and parts[2] != "Target"):
+                    report["disks"].setdefault(parts[2], {})["source"] = (
+                        parts[3]
+                    )
+            elif section == "disk" and current:
+                disk = report["disks"][current]
+                cap = re.match(r"^Capacity:\s+(\d+)", stripped)
+                if cap:
+                    disk["capacity"] = int(cap.group(1))
+                # Older virsh prints "vda rd_req N", newer "rd_req N".
+                reads = re.search(r"(?:^|\s)rd_req\s+(\d+)", stripped)
+                if reads:
+                    disk["rd_req"] = int(reads.group(1))
+        report["state"] = report["state"].strip().lower()
+        report["errors"] = report["errors"].strip().lower()
+        return report
+
+    def _assert_domain_healthy(
+            self, host, vm, volumes, require_root_reads=False,
+            read_timeout=30):
+        """Check the domain is running, not paused on I/O, and sees the disks.
+
+        Plain "running" in CloudStack can hide a domain paused on a disk
+        error, so this reads libvirt directly.
+        """
+        domain = self._vm_instance_name(vm)
+        report = self.__class__._domain_disk_report(host, domain)
+        state = report["state"]
+        self.assertTrue(
+            state.startswith("running"),
+            "Domain %s on host %s is not running: %r" % (
+                domain, host.id, state),
+        )
+        for bad in ("paused", "ioerror", "i/o", "crashed"):
+            self.assertNotIn(
+                bad, state,
+                "Domain %s on host %s is unhealthy: %r" % (
+                    domain, host.id, state),
+            )
+        self.assertIn(
+            "no errors", report["errors"],
+            "Domain %s on host %s reports block errors: %r" % (
+                domain, host.id, report["errors"]),
+        )
+        root_target = None
+        for volume in volumes:
+            current = self._get_volume(volume.id)
+            tokens = self._volume_path_tokens(current)
+            matches = [
+                (target, disk) for target, disk in report["disks"].items()
+                if any(token in disk.get("source", "") for token in tokens)
+            ]
+            self.assertEqual(
+                len(matches), 1,
+                "Volume %s (path %s) maps to %d disks of domain %s: %s"
+                % (current.id, getattr(current, "path", None),
+                   len(matches), domain, report["disks"]),
+            )
+            target, disk = matches[0]
+            if str(getattr(current, "type", "")).upper() == "ROOT":
+                root_target = target
+            expected = getattr(current, "size", None)
+            if expected:
+                self.assertEqual(
+                    disk.get("capacity"), int(expected),
+                    "QEMU sees %s bytes for volume %s but CloudStack "
+                    "reports %s" % (
+                        disk.get("capacity"), current.id, expected),
+                )
+        if not require_root_reads:
+            return report
+        self.assertIsNotNone(
+            root_target,
+            "No root disk of VM %s was among the checked volumes" % vm.id,
+        )
+        deadline = time.time() + read_timeout
+        while True:
+            reads = self.__class__._domain_disk_report(
+                host, domain
+            )["disks"].get(root_target, {}).get("rd_req", 0)
+            if reads and reads > 0:
+                return report
+            if time.time() >= deadline:
+                break
+            time.sleep(2)
+        self.fail(
+            "Root disk %s of domain %s on host %s served no reads within "
+            "%ss; the guest did not read from the migrated disk"
+            % (root_target, domain, host.id, read_timeout)
+        )
+
+    def _assert_volume_image_usable(self, protocol, pool, volume):
+        """Check a volume is intact with no VM. Used for detached disks."""
+        current = self._get_volume(volume.id)
+        size = getattr(current, "size", None)
+        if protocol.upper() == "NFS3":
+            hosts = self._scoped_nfs_hosts(pool)
+            self.assertTrue(
+                hosts, "No eligible KVM host for NFS pool %s" % pool.id
+            )
+            host = hosts[0]
+            _, file_path = self._assert_nfs_mount_and_file(
+                host, pool, current
+            )
+            quoted = shlex.quote(file_path)
+            check = self.__class__._ssh_output(
+                host,
+                "qemu-img check -U %s 2>&1; echo RC=$?" % quoted,
+            )
+            self.assertIn(
+                "RC=0", check,
+                "qemu-img check failed for %s on host %s: %s"
+                % (file_path, host.id, check),
+            )
+            info = self.__class__._ssh_output(
+                host,
+                "qemu-img info -U --output=json %s" % quoted,
+            )
+            try:
+                parsed = json.loads(info)
+            except ValueError:
+                self.fail(
+                    "qemu-img info for %s returned no JSON: %s"
+                    % (file_path, info)
+                )
+            self.assertEqual(
+                parsed.get("format"), "qcow2",
+                "%s is not qcow2: %s" % (file_path, info),
+            )
+            if size:
+                self.assertEqual(
+                    int(parsed.get("virtual-size", -1)), int(size),
+                    "%s virtual size %s differs from CloudStack size %s"
+                    % (file_path, parsed.get("virtual-size"), size),
+                )
+            return
+        lun = self.__class__.ontap.get_lun(
+            self.__class__.svm_name,
+            self._backend_name("ISCSI", pool, current),
+        )
+        self.assertIsNotNone(
+            lun, "ONTAP LUN for volume %s does not exist" % current.id
+        )
+        self.assertTrue(
+            lun.get("enabled", False),
+            "ONTAP LUN %s is not enabled" % lun.get("name"),
+        )
+        state = str((lun.get("status") or {}).get("state", "")).lower()
+        self.assertEqual(
+            state, "online",
+            "ONTAP LUN %s is %r, not online" % (lun.get("name"), state),
+        )
+        lun_size = (lun.get("space") or {}).get("size")
+        if size and lun_size is not None:
+            self.assertGreaterEqual(
+                int(lun_size), int(size),
+                "ONTAP LUN %s is smaller than CloudStack size %s"
+                % (lun.get("name"), size),
+            )
+
+    def _assert_offline_vm_usable(self, vm, protocol, pool, volumes):
+        """Power on a migrated stopped VM, verify the disks, stop it again.
+
+        The VM ends Stopped even when a check fails, so chained cases can
+        continue from the state they expect.
+        """
+        current_all = [self._get_volume(volume.id) for volume in volumes]
+        ontap_volumes = [
+            volume for volume in current_all if volume.storageid == pool.id
+        ]
+        for volume in ontap_volumes:
+            self._assert_volume_image_usable(protocol, pool, volume)
+        try:
+            running = self._start_vm(vm)
+            host = self.__class__._host_by_id(running.hostid)
+            if str(getattr(pool, "scope", "")).upper() == "CLUSTER":
+                self.assertEqual(
+                    host.clusterid, pool.clusterid,
+                    "VM started on host %s outside cluster of pool %s"
+                    % (host.id, pool.id),
+                )
+            all_volumes = [
+                self._get_volume(volume.id) for volume in volumes
+            ]
+            self._assert_dumpxml_contains_volumes(host, vm, all_volumes)
+            for volume in ontap_volumes:
+                self._assert_destination_access(
+                    protocol, pool, volume, host=host, is_running=True
+                )
+            if protocol.upper() != "NFS3":
+                self._assert_iscsi_lun_visible(host, pool, ontap_volumes)
+            self._assert_domain_healthy(
+                host, vm, all_volumes, require_root_reads=True
+            )
+        finally:
+            self._stop_vm(vm, forced=True)
+        for volume in ontap_volumes:
+            self._assert_destination_access(
+                protocol, pool, volume, is_running=False
+            )
+        self._assert_offline_host_state(
+            protocol, pool, vm=vm, volumes=ontap_volumes
+        )
+        return self._get_vm(vm.id)
+
+    # ------------------------------------------------------------------
+    # Cleanup. After the last case of a file, nothing this environment
+    # created may remain on CloudStack, on ONTAP or on the KVM hosts, whether
+    # the cases passed or failed.
+    #
+    # The ONTAP filer can be shared with other machines, so nothing is
+    # removed because its name merely looks like ours. Ownership is proven by
+    # this CloudStack's own database. See helpers/residue_cleanup.py.
+    # ------------------------------------------------------------------
+
+    TEST_ACCOUNT_PREFIX = "ontap_"
+    TEST_OFFERING_PREFIXES = ("ontap-migration-", "ontap-test-do-")
+    POOL_PREFIX = "OntapMigration"
+
+    @classmethod
+    def _cleanup_step(cls, label, func):
+        """Run one cleanup step. A failure is logged, never raised."""
+        try:
+            func()
+        except Exception as exc:
+            logger.warning("Cleanup step '%s' failed: %s", label, exc)
+
     @classmethod
     def tearDownClass(cls):
+        """Runs once after every case of the file, passed or failed."""
         old_timeout = getattr(
             getattr(cls, "apiClient", None) and cls.apiClient.connection,
             "asyncTimeout",
@@ -2557,77 +2895,290 @@ class OntapMigrationTestBase(OntapTestBase):
             # A short timeout must not be what skips the expunge below.
             cls.apiClient.connection.asyncTimeout = 300
         try:
-            cls._expunge_account_vms()
-        except Exception as exc:
-            logger.warning("Could not expunge leftover VMs: %s", exc)
-        for volume in reversed(cls.created_volumes or []):
-            try:
-                cmd = deleteVolumeAPI.deleteVolumeCmd()
-                cmd.id = volume.id
-                cls.apiClient.deleteVolume(cmd)
-            except Exception:
-                pass
-
-        if os.environ.get("ONTAP_MIGRATION_KEEP_POOLS") != "1":
-            try:
-                pools = list_storage_pools(
-                    cls.apiClient, zoneid=cls.zone.id
-                ) or []
-            except Exception as exc:
-                logger.warning(
-                    "Could not list migration pools for cleanup: %s", exc
-                )
-                pools = []
-            migration_pools = {
-                pool.id: pool for pool in pools
-                if str(getattr(pool, "name", "")).startswith(
-                    "OntapMigration"
-                )
-            }
-            for pool in cls.created_pools or []:
-                migration_pools[pool.id] = pool
-
-            for pool in migration_pools.values():
-                if str(
-                        getattr(pool, "type", "")
-                ) == "NetworkFilesystem":
-                    cls._cleanup_kvm_storage_pool_mounts(pool.id)
-
-            for pool in reversed(list(migration_pools.values())):
-                try:
-                    cls._delete_extra_pool(pool)
-                except Exception as exc:
-                    logger.warning(
-                        "Could not clean pool %s: %s", pool.id, exc
-                    )
-                    try:
-                        cls.ontap.delete_volume(pool.name)
-                        cls.ontap.delete_export_policy(
-                            "cs-%s-%s" % (cls.svm_name, pool.name)
-                        )
-                    except Exception as ontap_exc:
-                        logger.warning(
-                            "Could not directly clean ONTAP pool %s: %s",
-                            pool.name, ontap_exc
-                        )
-
-        cls.pool = None
-        cls.pool2 = None
-        try:
-            super(OntapMigrationTestBase, cls).tearDownClass()
-            if cls._created_network_id:
-                try:
-                    cmd = deleteNetworkAPI.deleteNetworkCmd()
-                    cmd.id = cls._created_network_id
-                    cls.apiClient.deleteNetwork(cmd)
-                except Exception as exc:
-                    logger.warning(
-                        "Could not clean network %s: %s",
-                        cls._created_network_id, exc
-                    )
+            cls._cleanup_step("tracked VMs", cls._expunge_account_vms)
+            cls._cleanup_step("tracked volumes", cls._delete_tracked_volumes)
+            cls._cleanup_step("ONTAP pools", cls._sweep_cloudstack_pools)
+            cls.pool = None
+            cls.pool2 = None
+            cls._cleanup_step(
+                "framework resources",
+                lambda: super(OntapMigrationTestBase, cls).tearDownClass(),
+            )
+            cls._cleanup_step("test network", cls._delete_created_network)
+            cls._cleanup_all_residue()
         finally:
             if old_timeout is not None:
                 cls.apiClient.connection.asyncTimeout = old_timeout
+
+    @classmethod
+    def _delete_tracked_volumes(cls):
+        for volume in reversed(cls.created_volumes or []):
+            try:
+                cmd = destroyVolumeAPI.destroyVolumeCmd()
+                cmd.id = volume.id
+                cmd.expunge = True
+                cls.apiClient.destroyVolume(cmd)
+            except Exception:
+                pass
+
+    @classmethod
+    def _delete_created_network(cls):
+        if not cls._created_network_id:
+            return
+        cmd = deleteNetworkAPI.deleteNetworkCmd()
+        cmd.id = cls._created_network_id
+        cls.apiClient.deleteNetwork(cmd)
+
+    @classmethod
+    def _cleanup_all_residue(cls):
+        """Remove everything this environment created, including leftovers of
+        earlier runs that were stopped before their own cleanup ran."""
+        cls._cleanup_step("test VMs", cls._sweep_cloudstack_vms)
+        cls._cleanup_step("test volumes", cls._sweep_cloudstack_volumes)
+        cls._cleanup_step("ONTAP pools", cls._sweep_cloudstack_pools)
+        cls._cleanup_step(
+            "test accounts and offerings", cls._sweep_accounts_and_offerings
+        )
+        cls._cleanup_step("ONTAP objects", cls._sweep_ontap_objects)
+        cls._cleanup_step("KVM hosts", cls._sweep_kvm_hosts)
+
+    @classmethod
+    def _test_vms(cls):
+        cmd = listVirtualMachinesAPI.listVirtualMachinesCmd()
+        cmd.listall = True
+        return [
+            vm for vm in (cls.apiClient.listVirtualMachines(cmd) or [])
+            if str(getattr(vm, "account", "")).startswith(
+                cls.TEST_ACCOUNT_PREFIX)
+            and str(getattr(vm, "state", "")).lower()
+            not in ("destroyed", "expunging")
+        ]
+
+    @classmethod
+    def _sweep_cloudstack_vms(cls):
+        for vm in cls._test_vms():
+            try:
+                if str(vm.state).lower() in (
+                        "running", "starting", "stopping", "migrating"):
+                    stop = stopVirtualMachineAPI.stopVirtualMachineCmd()
+                    stop.id = vm.id
+                    stop.forced = True
+                    try:
+                        cls.apiClient.stopVirtualMachine(stop)
+                    except Exception as exc:
+                        logger.warning("Could not stop VM %s: %s", vm.id, exc)
+                destroy = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
+                destroy.id = vm.id
+                destroy.expunge = True
+                cls.apiClient.destroyVirtualMachine(destroy)
+            except Exception as exc:
+                logger.warning("Could not remove VM %s: %s", vm.id, exc)
+        deadline = time.time() + 300
+        while time.time() < deadline and cls._test_vms():
+            time.sleep(5)
+
+    @classmethod
+    def _sweep_cloudstack_volumes(cls):
+        # destroyVolume with expunge removes the volume now. A plain delete
+        # leaves it in state Destroy for storage.cleanup.delay, 24 hours by
+        # default, and it keeps its file on primary storage until then.
+        cmd = listVolumesAPI.listVolumesCmd()
+        cmd.listall = True
+        for volume in cls.apiClient.listVolumes(cmd) or []:
+            if not str(getattr(volume, "account", "")).startswith(
+                    cls.TEST_ACCOUNT_PREFIX):
+                continue
+            if str(getattr(volume, "state", "")).lower() in (
+                    "expunging", "expunged"):
+                continue
+            try:
+                destroy = destroyVolumeAPI.destroyVolumeCmd()
+                destroy.id = volume.id
+                destroy.expunge = True
+                cls.apiClient.destroyVolume(destroy)
+            except Exception as exc:
+                logger.warning(
+                    "Could not expunge volume %s: %s", volume.id, exc)
+        # CloudStack does not list the volumes of an account that was
+        # deleted already, but their rows stay in this CloudStack's own
+        # database. Expunge those by id.
+        rows = cls.dbConnection.execute(
+            "SELECT v.uuid, v.name FROM volumes v "
+            "JOIN account a ON a.id = v.account_id "
+            "WHERE v.removed IS NULL AND a.account_name LIKE %s",
+            (cls.TEST_ACCOUNT_PREFIX + "%",),
+        ) or []
+        for uuid, name in rows:
+            try:
+                destroy = destroyVolumeAPI.destroyVolumeCmd()
+                destroy.id = uuid
+                destroy.expunge = True
+                cls.apiClient.destroyVolume(destroy)
+            except Exception as exc:
+                logger.warning("Could not expunge volume %s: %s", name, exc)
+
+    @classmethod
+    def _sweep_cloudstack_pools(cls):
+        """Delete every OntapMigration pool of this CloudStack.
+
+        The pool is ours because it exists in our CloudStack. Deleting it
+        also removes its FlexVol. If that fails, the FlexVol and export policy
+        that carry the same pool name are removed on ONTAP directly.
+        """
+        pools = list_storage_pools(cls.apiClient, zoneid=cls.zone.id) or []
+        owned = {
+            pool.id: pool for pool in pools
+            if str(getattr(pool, "name", "")).startswith(cls.POOL_PREFIX)
+        }
+        for pool in cls.created_pools or []:
+            owned.setdefault(pool.id, pool)
+        for pool in owned.values():
+            if str(getattr(pool, "type", "")) == "NetworkFilesystem":
+                cls._cleanup_step(
+                    "mounts of %s" % pool.name,
+                    lambda p=pool: cls._cleanup_kvm_storage_pool_mounts(p.id),
+                )
+        for pool in reversed(list(owned.values())):
+            try:
+                cls._delete_extra_pool(pool)
+            except Exception as exc:
+                logger.warning("Could not delete pool %s: %s", pool.name, exc)
+                try:
+                    for path in cls.ontap.list_lun_paths_in_volume(
+                            cls.svm_name, pool.name):
+                        cls.ontap.delete_lun(cls.svm_name, path)
+                    cls.ontap.delete_flexvol_in_svm(cls.svm_name, pool.name)
+                    cls.ontap.delete_export_policy_in_svm(
+                        cls.svm_name,
+                        "cs-%s-%s" % (cls.svm_name, pool.name),
+                    )
+                except Exception as ontap_exc:
+                    logger.warning(
+                        "Could not clean ONTAP objects of pool %s: %s",
+                        pool.name, ontap_exc,
+                    )
+        cls.created_pools = []
+
+    @classmethod
+    def _sweep_accounts_and_offerings(cls):
+        from marvin.cloudstackAPI import (
+            deleteAccount as deleteAccountAPI,
+            deleteDiskOffering as deleteDiskOfferingAPI,
+            deleteServiceOffering as deleteServiceOfferingAPI,
+            listAccounts as listAccountsAPI,
+            listDiskOfferings as listDiskOfferingsAPI,
+            listServiceOfferings as listServiceOfferingsAPI,
+        )
+        accounts = listAccountsAPI.listAccountsCmd()
+        accounts.listall = True
+        for account in cls.apiClient.listAccounts(accounts) or []:
+            if str(getattr(account, "name", "")).startswith(
+                    cls.TEST_ACCOUNT_PREFIX):
+                cls._cleanup_step(
+                    "account %s" % account.name,
+                    lambda a=account: cls.apiClient.deleteAccount(
+                        cls._with_id(deleteAccountAPI.deleteAccountCmd(), a)),
+                )
+        services = listServiceOfferingsAPI.listServiceOfferingsCmd()
+        for offering in cls.apiClient.listServiceOfferings(services) or []:
+            if str(getattr(offering, "name", "")).startswith(
+                    cls.TEST_OFFERING_PREFIXES):
+                cls._cleanup_step(
+                    "service offering %s" % offering.name,
+                    lambda o=offering: cls.apiClient.deleteServiceOffering(
+                        cls._with_id(
+                            deleteServiceOfferingAPI.deleteServiceOfferingCmd(),
+                            o)),
+                )
+        disks = listDiskOfferingsAPI.listDiskOfferingsCmd()
+        for offering in cls.apiClient.listDiskOfferings(disks) or []:
+            if str(getattr(offering, "name", "")).startswith(
+                    cls.TEST_OFFERING_PREFIXES):
+                cls._cleanup_step(
+                    "disk offering %s" % offering.name,
+                    lambda o=offering: cls.apiClient.deleteDiskOffering(
+                        cls._with_id(
+                            deleteDiskOfferingAPI.deleteDiskOfferingCmd(), o)),
+                )
+
+    @staticmethod
+    def _with_id(cmd, item):
+        cmd.id = item.id
+        return cmd
+
+    @classmethod
+    def _owned_from_database(cls):
+        """What this CloudStack has had. This is the proof of ownership."""
+        rows = cls.dbConnection.execute(
+            "SELECT name, created, removed FROM storage_pool "
+            "WHERE name LIKE %s", (cls.POOL_PREFIX + "%",)
+        )
+        if rows is None:
+            raise RuntimeError("storage_pool query returned nothing")
+        pools = {}
+        for name, created, removed in rows:
+            pools.setdefault(name, []).append((created, removed))
+        hosts = cls.dbConnection.execute(
+            "SELECT uuid, private_ip_address, storage_ip_address "
+            "FROM host WHERE type = 'Routing'"
+        )
+        if hosts is None:
+            raise RuntimeError("host query returned nothing")
+        host_uuids = {row[0] for row in hosts if row[0]}
+        host_ips = {ip for row in hosts for ip in row[1:] if ip}
+        return pools, host_uuids, host_ips
+
+    @classmethod
+    def _sweep_ontap_objects(cls):
+        pools, host_uuids, host_ips = cls._owned_from_database()
+        report = residue_cleanup.sweep_ontap(
+            cls.ontap, cls.svm_name, pools, host_uuids, host_ips,
+            cls._igroup_name, pool_prefix=cls.POOL_PREFIX,
+        )
+        logger.info(
+            "ONTAP cleanup removed %d FlexVols, %d export policies and %d "
+            "igroups; left %d objects that are not ours alone",
+            len(report["volumes"]), len(report["export_policies"]),
+            len(report["igroups"]), len(report["skipped"]),
+        )
+
+    @classmethod
+    def _sweep_kvm_hosts(cls):
+        pool_rows = cls.dbConnection.execute(
+            "SELECT uuid FROM storage_pool WHERE removed IS NULL"
+        )
+        vm_rows = cls.dbConnection.execute(
+            "SELECT instance_name FROM vm_instance WHERE removed IS NULL"
+        )
+        known_pools = {row[0] for row in (pool_rows or []) if row[0]}
+        known_vms = {row[0] for row in (vm_rows or []) if row[0]}
+        if not known_pools or not known_vms:
+            # CloudStack always has DefaultPrimary and system VMs. Empty
+            # lists mean the query failed, and then everything would look
+            # unknown.
+            logger.warning("Skipping host cleanup: CloudStack lists are empty")
+            return
+        try:
+            wwids = cls.ontap.lun_wwids(cls.svm_name)
+        except Exception as exc:
+            logger.warning("Could not read LUN list from ONTAP: %s", exc)
+            wwids = None
+        for creds in cls.kvm_hosts_ssh_creds or []:
+            def run(host, command, creds=creds):
+                ssh = SshClient(
+                    creds["host"], 22, creds["user"], creds["password"],
+                    retries=2, delay=2, timeout=60.0,
+                )
+                return "\n".join(
+                    str(line) for line in (ssh.execute(command) or []))
+            try:
+                report = residue_cleanup.sweep_host(
+                    run, creds["host"], known_pools, known_vms, wwids)
+                logger.info("Host %s cleanup removed: %s",
+                            creds["host"], report)
+            except Exception as exc:
+                logger.warning(
+                    "Host cleanup failed on %s: %s", creds["host"], exc)
 
     @classmethod
     def _list_vm_for_cleanup(cls, vm_id):
