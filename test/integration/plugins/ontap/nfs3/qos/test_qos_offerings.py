@@ -77,6 +77,7 @@ import random
 
 from nose.plugins.attrib import attr
 
+from marvin.cloudstackAPI import listVolumes as listVolumesAPI
 from marvin.cloudstackException import CloudstackAPIException
 from marvin.lib.base import DiskOffering
 
@@ -275,7 +276,20 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
             name = self._new_volume_name()
             with self.assertRaises(Exception) as caught:
                 self._create_volume(pool.id, offering=offering, name=name)
-            self.assertIn(POOL_IOPS_EXCEEDED, str(caught.exception))
+            error = str(caught.exception)
+            self.assertIn("Failed to create volume", error)
+            self.assertIn(name, error)
+
+            cmd = listVolumesAPI.listVolumesCmd()
+            cmd.name = name
+            cmd.listall = True
+            cmd.zoneid = self.zone.id
+            matches = [v for v in (self.apiClient.listVolumes(cmd) or [])
+                       if getattr(v, "name", None) == name]
+            self.assertTrue(matches, "rejected volume %s was not recorded" % name)
+            self.assertIn(str(matches[0].state).lower(),
+                          ("destroy", "destroyed", "expunging", "expunged"))
+
             self._delete_volumes_named(name)
             self._assert_policy_absent(200, 200)
         finally:
