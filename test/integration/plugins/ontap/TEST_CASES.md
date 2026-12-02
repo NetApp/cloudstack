@@ -19,7 +19,7 @@
 
 # ONTAP Integration Test Cases
 
-Complete reference for all 211 test cases across 14 test suites.
+Complete reference for all 290 test cases across 18 test suites.
 Each suite is sequential — tests must run in numbered order; each step builds on state created by the previous step.
 
 ---
@@ -170,6 +170,68 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 ---
 
+## Suite 5a — NFS3 Snapshot to Volume
+
+**File:** `nfs3/volume/test_snapshot_to_volume.py`
+**Class:** `TestOntapNfs3SnapshotToVolume`
+**Tag:** `nfs3_snapshot_to_volume`
+**Total:** 23 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach and CloudStack/ONTAP checks. Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_nfs3_pool` | Create the NFS3 primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_prepare_vm_with_data_volume` | Create the data volume, deploy VM-A, attach the volume, open SSH and write ROOT and DATA files | test_01 (`pool`) | Volume Ready and attached; VM-A Running; both markers read back | FlexVol online; source files present | positive |
+| 03 | `test_03_deploy_second_vm` | Deploy a second VM on the same pool | test_05 | VM-B `Running`; ROOT on the pool | ROOT file present on the shared FlexVol | positive |
+| 04 | `test_04_create_volume_from_root_snapshot` | Create a volume from a ROOT snapshot of the running VM | setup tests 01–03 (`vm`) | Volume `Ready` on the test pool; type `DATADISK`; `volumes.format` is `QCOW2` | Clone file (named after the volume UUID) exists in the FlexVol; removed after the clone is deleted | positive |
+| 05 | `test_05_create_volume_from_data_snapshot` | Create a volume from a DATA snapshot, attach it to the running VM and read the snapshot-time marker | setup tests 01–03 (`vm`, `volume`) | Clone `Ready`; marker is the snapshot-time token, not the one written after the snapshot; clone detaches and is deleted | Clone has its own file; file removed after the delete | positive |
+| 06 | `test_03_detach_and_reattach_clone_on_second_vm` | Write to a clone on VM-A, detach it, attach it to VM-B and read it back | setup tests 01–03 (`vm2`) | Write reads back on VM-A; same data reads on VM-B | Clone file stays in the FlexVol while detached; removed after the delete | positive |
+| 07 | `test_04_clone_is_independent_of_source` | Write to a clone, then to its source, and check each keeps its own data | setup tests 01–03 (`vm`, `volume`) | Clone holds the snapshot-time token; a write to the clone leaves the source marker unchanged; a write to the source leaves the clone marker unchanged | Clone file removed after the delete | positive |
+| 08 | `test_05_reject_clone_from_vm_snapshot` | Pass a VM snapshot ID to `createVolume` | setup tests 01–03 (`vm`) | Request is rejected naming `snapshotid` (does not exist); no volume record is left behind; the VM snapshot stays `Ready` | No file is added to the FlexVol | negative |
+| 09 | `test_06_reject_smaller_offering_for_root_snapshot` | Create a volume from a ROOT snapshot with a disk offering smaller than the ROOT disk | setup tests 01–03 (`vm`) | Request is rejected with `Invalid size for volume creation`; no volume record is left behind | No file is added to the FlexVol | negative |
+| 10 | `test_07_reject_attach_of_attached_clone_to_second_vm` | Attach a clone to VM-A, then attach it to VM-B without detaching | setup tests 01–03 (`vm`, `vm2`) | Second attach is rejected because the volume is already attached (`Please specify a volume that is not attached to any VM`); clone still references VM-A; VM-A still reads its marker; VM-B sees no new disk | Clone file stays in the FlexVol and no file is added (NFS3 has no per-volume access map) | negative |
+| 11 | `test_08_delete_snapshot_during_create` | Submit `createVolume` from a DATA snapshot without waiting, then delete the snapshot while the create is in flight | setup tests 01–03 (`vm`, `volume`) | Outcome is deterministic: if the create succeeds, the clone is `Ready` as `QCOW2` and is cleaned up; if it fails, no volume record is left behind. The snapshot is gone from CloudStack and ONTAP either way; the VM stays `Running` | Exactly one new file for the clone when it succeeds; no file added when it fails; FlexVol file set returns to baseline | positive or negative (race) |
+| 12 | `test_09_create_volume_keeps_offering_and_size` | `createVolume(snapshotid)` with no disk offering; the clone takes the source's offering and size | setup tests 01–03 (`vm`, `volume`) | Clone Ready as DATADISK on the pool, QCOW2; same offering and size as the source; no `cloneOfSnapshot` detail | One new file for the clone; source file unchanged | positive |
+| 13 | `test_10_reject_disk_offering_with_snapshot` | Pass both `snapshotid` and `diskofferingid` | setup tests 01–03 (`vm`) | Rejected with `Disk Offering ID cannot be passed`; no volume record left | No file added to the FlexVol | negative |
+| 14 | `test_11_create_volumes_concurrently_from_snapshot` | Three `createVolume(snapshotid)` requests at the same moment | setup tests 01–03 (`vm`) | All Ready as distinct DATADISK volumes on the pool | Exactly three new files, one per volume | positive |
+| 15 | `test_12_create_volume_after_source_deleted` | Snapshot a second data volume, delete it, then clone from the kept snapshot | setup tests 01–03 (`pool`) | Clone Ready as QCOW2 on the pool | Source file removed when the source is deleted; clone has its own file | positive |
+| 16 | `test_13_create_volume_from_snapshot_of_clone` | Snapshot a clone, then create a volume from that snapshot | setup tests 01–03 (`vm`, `volume`) | Snapshot of the clone `BackedUp`; new volume Ready as QCOW2 | Own FlexVol snapshot; new volume has its own file | positive |
+| 17 | `test_14_reject_create_when_ontap_snapshot_missing` | Delete a snapshot's FlexVol snapshot on ONTAP, then `createVolume` from the CloudStack snapshot | setup tests 01–03 (`vm`) | Request fails; no usable volume record | No file added to the FlexVol | negative |
+| 18 | `test_15_reject_create_on_disabled_pool` | Disable the pool; create is rejected; enable it again; the same snapshot then gives a clone | setup tests 01–03 (`vm`) | Rejected while Disabled; clone Ready once the pool is `Up` | No file added while Disabled | negative then positive |
+| 19 | `test_16_reject_nonexistent_snapshot` | `createVolume` with a random snapshot UUID | setup tests 01–03 | Rejected as an unknown `snapshotid`; no volume record left | No file added | negative |
+| 20 | `test_17_reject_create_on_different_pool` | Create a second pool and disable the suite pool so only the second can be chosen | setup tests 01–03 (`vm`, `volume`) | Rejected; suite pool re-enabled and second pool removed | No file added to either pool's FlexVol | negative |
+| 21 | `test_18_reject_create_with_missing_snapshot_metadata` | Delete each required `snapshot_details` row in turn, attempt the create, restore the row | setup tests 01–03 (`vm`) | Each attempt rejected; with all rows restored a clone is created | No file added while a row is missing | negative then positive |
+| 22 | `test_22_create_root_snapshot_volume_with_larger_offering` | Create a volume from a ROOT snapshot with a disk offering larger than the ROOT disk | setup tests 01–03 (`vm`) | Volume Ready as DATADISK on the test pool; larger offering and size recorded | Clone file exists in the FlexVol and is removed during cleanup | positive |
+| 23 | `test_23_destroy_vm_and_cleanup` | Destroy the VMs, delete the data volume and the pool | test_22 | VMs and volume no longer listed; pool no longer listed | FlexVol deleted; export policy deleted | cleanup |
+
+---
+## Suite 5b — NFS3 Snapshot to Template
+
+**File:** `nfs3/template/test_snapshot_to_template.py`
+**Class:** `TestOntapNfs3SnapshotToTemplate`
+**Tag:** `nfs3_snapshot_to_template`
+**Total:** 17 tests | **Scope:** dedicated create-template-from-snapshot coverage for ROOT and DATA volume snapshots, including chained template deployment and CloudStack/ONTAP checks. Setup (01–05) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_nfs3_pool` | Create the NFS3 primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_create_ontap_data_volume` | Create a CloudStack data volume on the ONTAP pool | test_01 (`pool`) | Volume listed in `listVolumes` | FlexVol still `online` | positive |
+| 03 | `test_03_deploy_vm` | Deploy a VM whose ROOT disk is on the ONTAP pool | test_02 (`pool`, `volume`) | `vm.state == "Running"`; ROOT on the pool | Template cache seeded | positive |
+| 04 | `test_04_attach_volume_to_vm` | Attach the data volume to the running VM | test_03 (`vm`, `volume`) | `volume.virtualmachineid == vm.id` | Data volume present on the pool | positive |
+| 05 | `test_05_open_ssh_and_write_root_data_files` | Open an SSH port forward; write ROOT and DATA marker files | test_04 | SSH login succeeds; both markers read back | FlexVol still `online` | positive |
+| 06 | `test_06_create_template_from_root_snapshot` | Snapshot the running VM root disk, create a template, deploy a VM from it | setup tests 01–05 (`vm`) | Template is Ready; deployed VM has the file; suite VM stays Running; snapshot stays BackedUp | FlexVol snapshot remains; FlexVol files unchanged by the template create | positive |
+| 07 | `test_07_template_from_older_root_snapshot` | Two ROOT snapshots taken in order; template from the older one | setup tests 01–05 (`vm`) | Deployed VM has the older file and not the newer one | Both FlexVol snapshots remain | positive |
+| 08 | `test_08_two_templates_from_two_snapshots` | Two createTemplate calls at the same time, one per snapshot | setup tests 01–05 (`vm`) | Both templates Ready and distinct; both snapshots BackedUp | Both FlexVol snapshots remain; FlexVol files unchanged | positive |
+| 09 | `test_09_delete_template_keeps_snapshot` | Delete the template | setup tests 01–05 (`vm`) | Template gone; snapshot BackedUp | FlexVol snapshot remains | positive |
+| 10 | `test_10_delete_snapshot_keeps_template` | Delete the source snapshot after the template is Ready | setup tests 01–05 (`vm`) | Template still Ready and deploys with the file | FlexVol snapshot removed; template unaffected | positive |
+| 11 | `test_11_template_stores_attributes` | Create with password-enabled and dynamically-scalable set | setup tests 01–05 (`vm`) | Template stores both flags and the suite OS type | Snapshot remains | positive |
+| 12 | `test_12_template_after_vm_expunged` | Snapshot a VM, expunge it, then create the template | setup tests 01–05 (`vm`) | Template Ready; deploys with the file | Snapshot remains | positive |
+| 13 | `test_13_data_snapshot_template_unbootable` | Template from a DATA snapshot; deploy from it | setup tests 01–05 (`vm`, `volume`) | Deploy succeeds and the VM reaches Running; on the KVM host libvirt reports it running and its root disk read counter stays flat and under 8 MiB (no OS loaded); SSH is unreachable | Snapshot remains | negative |
+| 14 | `test_14_reject_missing_template_fields` | createTemplate with an empty name, then with no OS type | setup tests 01–05 (`vm`) | Both calls rejected; no template created | FlexVol files unchanged; snapshot remains | negative |
+| 15 | `test_15_reject_second_template_same_snapshot` | Two createTemplate calls for one snapshot at the same time | setup tests 01–05 (`vm`) | One succeeds and is Ready; the other is rejected with a concurrent or duplicate-state error; the loser is not Ready, no template stays in Creating, the account gains exactly one template, the snapshot returns to BackedUp | Snapshot remains; FlexVol files unchanged | negative |
+| 16 | `test_16_template_chain_preserves_root_not_data` | Create template-1, deploy VM-1, write ROOT and attached DATA markers, create template-2 from VM-1's ROOT snapshot, then deploy VM-2 | setup tests 01–05 (`vm`, `volume`) | VM-1 contains template-1 ROOT data; VM-2 contains VM-1's updated ROOT data; neither deployed VM inherits a DATA disk | Both ROOT snapshots remain; DATA file is separate from both templates | positive |
+| 17 | `test_17_destroy_vm_and_cleanup` | Destroy the VM, delete the data volume and the pool | test_16 | VM and volume no longer listed; pool no longer listed | FlexVol deleted; export policy deleted | cleanup |
+
+---
 ## Suite 6 — iSCSI Pool Lifecycle
 
 **File:** `iscsi/pool/test_pool_lifecycle.py`
@@ -306,6 +368,69 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 ---
 
+## Suite 10a — iSCSI Snapshot to Volume
+
+**File:** `iscsi/volume/test_snapshot_to_volume.py`
+**Class:** `TestOntapIscsiSnapshotToVolume`
+**Tag:** `iscsi_snapshot_to_volume`
+**Total:** 24 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach and CloudStack/ONTAP checks. Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_iscsi_pool` | Create the iSCSI primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_prepare_vm_with_data_volume` | Create the data volume, deploy VM-A, attach the volume, open SSH and write ROOT and DATA files | test_01 (`pool`) | Volume Ready and attached; VM-A Running; both markers read back | FlexVol online; ROOT and DATA LUNs present and mapped | positive |
+| 03 | `test_03_deploy_second_vm` | Deploy a second VM on the same pool | test_05 | VM-B `Running`; ROOT on the pool | ROOT file present on the shared FlexVol | positive |
+| 04 | `test_04_create_volume_from_root_snapshot` | Create a volume from a ROOT snapshot of the running VM | setup tests 01–03 (`vm`) | Volume `Ready` on the test pool; type `DATADISK`; `volumes.format` is `RAW` | Clone LUN exists in the FlexVol; removed after the clone is deleted | positive |
+| 05 | `test_05_create_volume_from_data_snapshot` | Create a volume from a DATA snapshot, attach it to the running VM and read the snapshot-time marker | setup tests 01–03 (`vm`, `volume`) | Clone `Ready`; marker is the snapshot-time token, not the one written after the snapshot; clone detaches and is deleted | Clone has its own LUN; LUN removed after the delete | positive |
+| 06 | `test_03_detach_and_reattach_clone_on_second_vm` | Write to a clone on VM-A, detach it, attach it to VM-B and read it back | setup tests 01–03 (`vm2`) | Write reads back on VM-A; same data reads on VM-B | Clone LUN stays in the FlexVol while detached; removed after the delete | positive |
+| 07 | `test_04_clone_is_independent_of_source` | Write to a clone, then to its source, and check each keeps its own data | setup tests 01–03 (`vm`, `volume`) | Clone holds the snapshot-time token; a write to the clone leaves the source marker unchanged; a write to the source leaves the clone marker unchanged | Clone LUN removed after the delete | positive |
+| 08 | `test_05_reject_clone_from_vm_snapshot` | Pass a VM snapshot ID to `createVolume` | setup tests 01–03 (`vm`) | Request is rejected; no volume record is left behind; the VM snapshot stays `Ready` | FlexVol gains and loses no LUN | negative |
+| 09 | `test_06_reject_smaller_offering_for_root_snapshot` | Create a volume from a ROOT snapshot with a disk offering smaller than the ROOT disk | setup tests 01–03 (`vm`) | Request is rejected; no volume record is left behind | FlexVol gains and loses no LUN | negative |
+| 10 | `test_07_reject_attach_of_attached_clone_to_second_vm` | Attach a clone to VM-A, then attach it to VM-B without detaching | setup tests 01–03 (`vm`, `vm2`) | Second attach is rejected because the volume is already attached (`Please specify a volume that is not attached to any VM`); clone still references VM-A; VM-A still reads its marker; VM-B sees no new disk | Clone LUN maps unchanged: VM-A's map remains, none added for VM-B | negative |
+| 11 | `test_08_delete_snapshot_during_create` | Submit `createVolume` from a DATA snapshot without waiting, then delete the snapshot while the create is in flight | setup tests 01–03 (`vm`, `volume`) | Outcome is deterministic: if the create succeeds, the clone is `Ready` as `RAW` and is cleaned up; if it fails, no volume record is left behind. The snapshot is gone from CloudStack and ONTAP either way; the VM stays `Running` | Exactly one new LUN for the clone when it succeeds; no LUN added when it fails; FlexVol LUN set returns to baseline | positive or negative (race) |
+| 12 | `test_09_create_volume_keeps_offering_and_size` | `createVolume(snapshotid)` with no disk offering; the clone takes the source's offering and size | setup tests 01–03 (`vm`, `volume`) | Clone Ready as DATADISK on the pool, RAW; same offering and size as the source; no `cloneOfSnapshot` detail | One new LUN for the clone; source LUN unchanged | positive |
+| 13 | `test_10_reject_disk_offering_with_snapshot` | Pass both `snapshotid` and `diskofferingid` | setup tests 01–03 (`vm`) | Rejected with `Disk Offering ID cannot be passed`; no volume record left | No LUN added to the FlexVol | negative |
+| 14 | `test_11_create_volumes_concurrently_from_snapshot` | Three `createVolume(snapshotid)` requests at the same moment | setup tests 01–03 (`vm`) | All Ready as distinct DATADISK volumes on the pool | Exactly three new LUNs, one per volume | positive |
+| 15 | `test_12_create_volume_after_source_deleted` | Snapshot a second data volume, delete it, then clone from the kept snapshot | setup tests 01–03 (`pool`) | Clone Ready as RAW on the pool | Source LUN removed when the source is deleted; clone has its own LUN | positive |
+| 16 | `test_13_create_volume_from_snapshot_of_clone` | Snapshot a clone, then create a volume from that snapshot | setup tests 01–03 (`vm`, `volume`) | Snapshot of the clone `BackedUp`; new volume Ready as RAW | Own FlexVol snapshot; new volume has its own LUN | positive |
+| 17 | `test_14_reject_create_when_ontap_snapshot_missing` | Delete a snapshot's FlexVol snapshot on ONTAP, then `createVolume` from the CloudStack snapshot | setup tests 01–03 (`vm`) | Request fails; no usable volume record | No LUN added to the FlexVol | negative |
+| 18 | `test_15_reject_create_on_disabled_pool` | Disable the pool; create is rejected; enable it again; the same snapshot then gives a clone | setup tests 01–03 (`vm`) | Rejected while Disabled; clone Ready once the pool is `Up` | No LUN added while Disabled | negative then positive |
+| 19 | `test_16_reject_nonexistent_snapshot` | `createVolume` with a random snapshot UUID | setup tests 01–03 | Rejected as an unknown `snapshotid`; no volume record left | No LUN added | negative |
+| 20 | `test_17_reject_create_on_different_pool` | Create a second pool and disable the suite pool so only the second can be chosen | setup tests 01–03 (`vm`, `volume`) | Rejected; suite pool re-enabled and second pool removed | No LUN added to either pool's FlexVol | negative |
+| 21 | `test_18_reject_create_with_missing_snapshot_metadata` | Delete each required `snapshot_details` row in turn, attempt the create, restore the row | setup tests 01–03 (`vm`) | Each attempt rejected; with all rows restored a clone is created | No LUN added while a row is missing | negative then positive |
+| 22 | `test_19_reject_duplicate_volume_name_from_snapshot` | Create two volumes from one snapshot with the same volume name (the LUN name is built from it) | setup tests 01–03 (`vm`, `volume`) | First volume `Ready`; second create rejected or ends in a failed state; first volume stays `Ready` | One new LUN for the first volume; the failed create adds or removes no LUN | negative |
+| 23 | `test_23_create_root_snapshot_volume_with_larger_offering` | Create a volume from a ROOT snapshot with a disk offering larger than the ROOT disk | setup tests 01–03 (`vm`) | Volume Ready as DATADISK on the test pool; larger offering and size recorded | Clone LUN exists at the larger size and is removed during cleanup | positive |
+| 24 | `test_24_destroy_vm_and_cleanup` | Destroy the VMs, delete the data volume and the pool | test_23 | VMs and volume no longer listed; pool no longer listed | FlexVol and LUNs deleted | cleanup |
+
+---
+## Suite 10b — iSCSI Snapshot to Template
+
+**File:** `iscsi/template/test_snapshot_to_template.py`
+**Class:** `TestOntapIscsiSnapshotToTemplate`
+**Tag:** `iscsi_snapshot_to_template`
+**Total:** 17 tests | **Scope:** dedicated create-template-from-snapshot coverage for ROOT and DATA volume snapshots, including chained template deployment and CloudStack/ONTAP checks. Setup (01–05) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_iscsi_pool` | Create the iSCSI primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_create_ontap_data_volume` | Create a CloudStack data volume on the ONTAP pool | test_01 (`pool`) | Volume listed in `listVolumes` | FlexVol still `online` | positive |
+| 03 | `test_03_deploy_vm` | Deploy a VM whose ROOT disk is on the ONTAP pool | test_02 (`pool`, `volume`) | `vm.state == "Running"`; ROOT on the pool | `cs_tmpl_*` cache LUN seeded | positive |
+| 04 | `test_04_attach_volume_to_vm` | Attach the data volume to the running VM | test_03 (`vm`, `volume`) | `volume.virtualmachineid == vm.id` | LUN-map created for the data volume | positive |
+| 05 | `test_05_open_ssh_and_write_root_data_files` | Open an SSH port forward; write ROOT and DATA marker files | test_04 | SSH login succeeds; both markers read back | FlexVol still `online` | positive |
+| 06 | `test_06_create_template_from_root_snapshot` | Snapshot the running VM root disk, create a template, deploy a VM from it | setup tests 01–05 (`vm`) | Template is Ready; deployed VM has the file; suite VM stays Running; snapshot stays BackedUp | FlexVol snapshot remains; FlexVol LUN set unchanged by the template create | positive |
+| 07 | `test_07_template_from_older_root_snapshot` | Two ROOT snapshots taken in order; template from the older one | setup tests 01–05 (`vm`) | Deployed VM has the older file and not the newer one | Both FlexVol snapshots remain | positive |
+| 08 | `test_08_two_templates_from_two_snapshots` | Two createTemplate calls at the same time, one per snapshot | setup tests 01–05 (`vm`) | Both templates Ready and distinct; both snapshots BackedUp | Both FlexVol snapshots remain; FlexVol LUN set unchanged | positive |
+| 09 | `test_09_delete_template_keeps_snapshot` | Delete the template | setup tests 01–05 (`vm`) | Template gone; snapshot BackedUp | FlexVol snapshot remains | positive |
+| 10 | `test_10_delete_snapshot_keeps_template` | Delete the source snapshot after the template is Ready | setup tests 01–05 (`vm`) | Template still Ready and deploys with the file | FlexVol snapshot removed; template unaffected | positive |
+| 11 | `test_11_template_stores_attributes` | Create with password-enabled and dynamically-scalable set | setup tests 01–05 (`vm`) | Template stores both flags and the suite OS type | Snapshot remains | positive |
+| 12 | `test_12_template_after_vm_expunged` | Snapshot a VM, expunge it, then create the template | setup tests 01–05 (`vm`) | Template Ready; deploys with the file | Snapshot remains | positive |
+| 13 | `test_13_data_snapshot_template_unbootable` | Template from a DATA snapshot; deploy from it | setup tests 01–05 (`vm`, `volume`) | Deploy succeeds and the VM reaches Running; on the KVM host libvirt reports it running and its root disk read counter stays flat and under 8 MiB (no OS loaded); SSH is unreachable | Snapshot remains | negative |
+| 14 | `test_14_reject_missing_template_fields` | createTemplate with an empty name, then with no OS type | setup tests 01–05 (`vm`) | Both calls rejected; no template created | FlexVol LUN set unchanged; snapshot remains | negative |
+| 15 | `test_15_reject_second_template_same_snapshot` | Two createTemplate calls for one snapshot at the same time | setup tests 01–05 (`vm`) | One succeeds and is Ready; the other is rejected with a concurrent or duplicate-state error; the loser is not Ready, no template stays in Creating, the account gains exactly one template, the snapshot returns to BackedUp | Snapshot remains; FlexVol LUN set unchanged | negative |
+| 16 | `test_16_template_chain_preserves_root_not_data` | Create template-1, deploy VM-1, write ROOT and attached DATA markers, create template-2 from VM-1's ROOT snapshot, then deploy VM-2 | setup tests 01–05 (`vm`, `volume`) | VM-1 contains template-1 ROOT data; VM-2 contains VM-1's updated ROOT data; neither deployed VM inherits a DATA disk | Both ROOT snapshots remain; DATA LUN is separate from both templates | positive |
+| 17 | `test_17_destroy_vm_and_cleanup` | Destroy the VM, delete the data volume and the pool | test_16 | VM and volume no longer listed; pool no longer listed | FlexVol and LUNs deleted | cleanup |
+
+---
 ## Suite 11 — NFS3 Template Cache Negative / Boundary
 
 **File:** `nfs3/template/test_template_cache_negative.py`
@@ -434,6 +559,8 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | NFS3 Volume Lifecycle | NFS3 | Cluster | 5 | ✅ |
 | NFS3 QoS Offerings | NFS3 | Cluster | 28 | 🆕 |
 | NFS3 VM + Volume Attach | NFS3 | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation |
+| NFS3 Snapshot to Volume | NFS3 | Cluster | 23 | 🆕 dedicated suite; not yet lab-run |
+| NFS3 Snapshot to Template | NFS3 | Cluster | 17 | 🆕 dedicated suite; not yet lab-run |
 | NFS3 Template Cache Negative | NFS3 | Cluster | 3 | 🆕 |
 | iSCSI Pool Lifecycle | iSCSI | Cluster | 21 | ✅ |
 | iSCSI Pool with Volumes | iSCSI | Cluster | 13 | ✅ |
@@ -441,5 +568,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | iSCSI Volume Lifecycle | iSCSI | Cluster | 5 | ✅ |
 | iSCSI QoS Offerings | iSCSI | Cluster | 28 | 🆕 |
 | iSCSI VM + Volume Attach | iSCSI | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation; detach limitation |
+| iSCSI Snapshot to Volume | iSCSI | Cluster | 24 | 🆕 dedicated suite; not yet lab-run |
+| iSCSI Snapshot to Template | iSCSI | Cluster | 17 | 🆕 dedicated suite; not yet lab-run |
 | iSCSI Template Cache Negative | iSCSI | Cluster | 3 | 🆕 |
-| **Total** | | | **209** | **Resize and snapshot cases pending lab validation** |
+| **Total** | | | **290** | **Resize and snapshot cases pending lab validation; snapshot-to-volume and snapshot-to-template suites not yet lab-run** |
