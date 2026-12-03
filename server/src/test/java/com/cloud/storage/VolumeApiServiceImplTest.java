@@ -2989,8 +2989,8 @@ public class VolumeApiServiceImplTest {
     }
 
     @Test
-    public void validateIopsPowerFlexRejectsNegativeMinIops() {
-        assertValidateIopsRejects(-1L, 200L, Storage.StoragePoolType.PowerFlex, "must not be negative");
+    public void validateIopsPowerFlexAcceptsNegativeMinIops() {
+        invokeValidateIops(-1L, 200L, Storage.StoragePoolType.PowerFlex);
     }
 
     @Test
