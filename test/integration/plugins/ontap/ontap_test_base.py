@@ -76,8 +76,6 @@ from marvin.sshClient import SshClient
 from marvin.lib.common import (
     get_domain, get_zone, list_clusters, list_storage_pools,
 )
-from marvin.lib.utils import cleanup_resources
-
 from helpers import kvm_host
 from helpers import template_cache_util as tcu
 
@@ -1798,10 +1796,37 @@ class OntapTestBase(cloudstackTestCase):
                 logger.warning("tearDownClass: could not delete volume %s: %s"
                                % (vol.id, e))
 
-        try:
-            cleanup_resources(cls.apiClient, cls._cleanup)
-        except Exception as e:
-            logger.debug("tearDownClass cleanup_resources: %s" % e)
+        cls._delete_setup_resources()
+
+    @classmethod
+    def _delete_setup_resources(cls):
+        """Delete the objects in ``cls._cleanup``, one at a time.
+
+        marvin's cleanup_resources stops at the first failed delete, so one
+        failure (the account, for example) left every object after it behind,
+        and the error was only logged at debug level.  Each object is tried
+        on its own, with retries, and a failure is logged as a warning.
+        Returns the labels of the objects that could not be deleted.
+        """
+        pending = list(cls._cleanup or [])
+        cls._cleanup = []
+        failed = []
+        for obj in pending:
+            label = "%s %s" % (
+                type(obj).__name__,
+                getattr(obj, "name", None) or getattr(obj, "id", "?"))
+            for attempt in range(1, 4):
+                try:
+                    obj.delete(cls.apiClient)
+                    break
+                except Exception as exc:
+                    if attempt == 3:
+                        logger.warning(
+                            "tearDownClass: could not delete %s: %s" % (label, exc))
+                        failed.append(label)
+                    else:
+                        time.sleep(10)
+        return failed
 
     # No per-test tearDown — state intentionally persists between steps.
 

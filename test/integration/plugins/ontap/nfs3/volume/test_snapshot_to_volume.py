@@ -339,6 +339,7 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
                 "tags": self.__class__.pool_tags,
             },
         )
+        self.__class__._cleanup.append(small)
         try:
             message = self._expect_clone_rejected(snap.id, disk_offering_id=small.id)
             logger.info("test_09: %d GiB offering for a %d byte ROOT snapshot rejected: %s"
@@ -348,9 +349,10 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
         finally:
             try:
                 small.delete(self.apiClient)
+                self.__class__._cleanup.remove(small)
             except Exception as exc:
-                logger.warning("test_09: could not delete disk offering %s: %s"
-                               % (small.id, exc))
+                logger.warning("test_09: could not delete disk offering %s, "
+                               "tearDownClass will retry: %s" % (small.id, exc))
 
     @attr(tags=[TAG], required_hardware=True)
     def test_10_reject_attach_of_attached_clone_to_second_vm(self):
@@ -764,6 +766,8 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
         pool_a = self.__class__.pool
         snap = self._take_volume_snapshot_when_accepted(self.__class__.volume.id)
         pool_b = self._create_pool()
+        # Tracked on the class so tearDownClass removes it if this test fails.
+        self.__class__.pool2 = pool_b
         try:
             self._poll_pool_state(pool_b.id, "Up", timeout=120)
             try:
@@ -774,6 +778,7 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
                 self._set_pool_enabled(pool_a.id, True)
         finally:
             self._remove_pool(pool_b)
+            self.__class__.pool2 = None
         self._finish_volume_snapshot(snap.id)
 
     @attr(tags=[TAG], required_hardware=True)

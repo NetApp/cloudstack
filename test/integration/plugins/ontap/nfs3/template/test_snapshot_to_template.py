@@ -240,9 +240,11 @@ class TestOntapNfs3SnapshotToTemplate(OntapSnapshotBase):
             if not self._template_record(template_id):
                 if template_id in self._template_ids:
                     self._template_ids.remove(template_id)
+                self.__class__._all_template_ids.discard(template_id)
                 return
             try:
                 self._delete_template(template_id)
+                self._wait_template_gone(template_id)
                 return
             except Exception as exc:
                 if time.time() >= deadline:
@@ -254,6 +256,7 @@ class TestOntapNfs3SnapshotToTemplate(OntapSnapshotBase):
         deadline = time.time() + 300
         while time.time() < deadline:
             if not self._template_record(template_id):
+                self.__class__._all_template_ids.discard(template_id)
                 return
             time.sleep(5)
         self.fail("Template %s is still listed after delete" % template_id)
@@ -278,6 +281,7 @@ class TestOntapNfs3SnapshotToTemplate(OntapSnapshotBase):
         template_id = getattr(response, "id", None)
         if template_id:
             self._template_ids.append(template_id)
+            self.__class__._all_template_ids.add(template_id)
         return response
 
     def _create_ready_template(self, snap, ontap_names, name, suite_running=True, **flags):

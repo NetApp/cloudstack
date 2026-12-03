@@ -45,6 +45,7 @@ from marvin.cloudstackAPI import (
     createStoragePool as createStoragePoolAPI,
     createVolume as createVolumeAPI,
     deleteNetwork as deleteNetworkAPI,
+    deleteTemplate as deleteTemplateAPI,
     deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyVolume as destroyVolumeAPI,
@@ -53,6 +54,8 @@ from marvin.cloudstackAPI import (
     enableStorageMaintenance,
     listNetworkOfferings as listNetworkOfferingsAPI,
     listNetworks as listNetworksAPI,
+    listTemplates as listTemplatesAPI,
+    listVirtualMachines as listVirtualMachinesAPI,
     listVolumes as listVolumesAPI,
     queryAsyncJobResult,
     stopVirtualMachine as stopVirtualMachineAPI,
@@ -237,6 +240,7 @@ class OntapSnapshotBase(OntapTestBase):
         cls.apiClient = testclient.getApiClient()
         cls.dbConnection = testclient.getDbConnection()
         cls._all_volume_snapshot_ids = set()
+        cls._all_template_ids = set()
         config = get_datacenter_config(testclient, cls)
 
         names = _PROTOCOLS[cls.PROTOCOL.upper()]
@@ -376,27 +380,19 @@ class OntapSnapshotBase(OntapTestBase):
 
     @classmethod
     def tearDownClass(cls):
-        """Destroy the VMs first, then delegate pool/volume cleanup to super."""
-        cls._delete_kept_vm_snapshots()
-        for vm in (cls.vm2, cls.vm):
-            if vm is None:
-                continue
-            try:
-                cls._stop_and_expunge_vm(vm.id)
-            except Exception as e:
-                logger.warning("tearDownClass: could not stop/destroy VM %s: "
-                               "%s" % (vm.id, e))
-                try:
-                    dest_cmd = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
-                    dest_cmd.id = vm.id
-                    dest_cmd.expunge = True
-                    cls.apiClient.destroyVirtualMachine(dest_cmd)
-                except Exception as de:
-                    logger.warning("tearDownClass: could not destroy VM %s: "
-                                   "%s" % (vm.id, de))
-        cls.vm2 = None
-        cls.vm = None
+        """
+        Remove everything this suite created, in dependency order, then fail
+        the class if CloudStack still lists any of it.
 
+        Order: VMs (a template cannot be deleted while a VM uses it), then
+        templates, volumes, volume snapshots, the guest network, and finally
+        the base class, which removes the pools, the volumes and the
+        account and offerings in ``cls._cleanup``.
+        """
+        cleanup_refs = list(cls._cleanup or [])
+        cls._delete_kept_vm_snapshots()
+        cls._destroy_suite_vms()
+        cls._delete_suite_templates()
         cls._force_expunge_suite_volumes()
         for snap_id in list(cls._all_volume_snapshot_ids):
             try:
@@ -418,7 +414,148 @@ class OntapSnapshotBase(OntapTestBase):
                     "tearDownClass: could not delete network %s: %s"
                     % (cls._created_network_id, e))
 
-        super(OntapSnapshotBase, cls).tearDownClass()
+        try:
+            super(OntapSnapshotBase, cls).tearDownClass()
+        finally:
+            # The base teardown removes pools and volumes before reaching its
+            # account/offering cleanup.  If that earlier work raises while the
+            # run is already handling Ctrl+C, still remove the setup objects.
+            if cls._cleanup:
+                cls._delete_setup_resources()
+
+        leftovers = cls._suite_leftovers(cleanup_refs)
+        if leftovers:
+            raise AssertionError(
+                "tearDownClass left resources behind in CloudStack: %s"
+                % "; ".join(leftovers))
+
+    @classmethod
+    def _list_suite_vms(cls):
+        """Every VM this suite deployed, found by the suite's service offering."""
+        if not cls.service_offering_id or cls.account is None:
+            return []
+        cmd = listVirtualMachinesAPI.listVirtualMachinesCmd()
+        cmd.account = cls.account.name
+        cmd.domainid = cls.domain.id
+        cmd.listall = True
+        cmd.serviceofferingid = cls.service_offering_id
+        return cls.apiClient.listVirtualMachines(cmd) or []
+
+    @classmethod
+    def _destroy_suite_vms(cls):
+        """Expunge the tracked VMs and any other VM the suite left behind.
+
+        A VM that fails to expunge stays listed, so _suite_leftovers reports it.
+        """
+        vm_ids = [vm.id for vm in (cls.vm2, cls.vm) if vm is not None]
+        for vm in cls._list_suite_vms():
+            if vm.id not in vm_ids:
+                vm_ids.append(vm.id)
+        for vm_id in vm_ids:
+            try:
+                for snap in VmSnapshot.list(
+                        cls.apiClient, virtualmachineid=vm_id, listall=True) or []:
+                    VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id)
+            except Exception as exc:
+                logger.warning("tearDownClass: could not delete VM snapshots of "
+                               "%s: %s" % (vm_id, exc))
+            try:
+                cls._stop_and_expunge_vm(vm_id)
+            except Exception as exc:
+                logger.warning("tearDownClass: could not stop/expunge VM %s: %s"
+                               % (vm_id, exc))
+        cls.vm2 = None
+        cls.vm = None
+        cls.vm2_ssh = None
+        cls.vm_ssh = None
+
+    @classmethod
+    def _template_listed(cls, template_id):
+        """True while CloudStack still lists the template for this suite's account."""
+        cmd = listTemplatesAPI.listTemplatesCmd()
+        cmd.id = template_id
+        cmd.templatefilter = "self"
+        cmd.zoneid = cls.zone.id
+        cmd.account = cls.account.name
+        cmd.domainid = cls.domain.id
+        cmd.listall = True
+        try:
+            return bool(cls.apiClient.listTemplates(cmd))
+        except Exception as exc:
+            if "entity does not exist" in str(exc):
+                return False
+            raise
+
+    @classmethod
+    def _delete_suite_templates(cls, timeout=300):
+        """Delete every template the suite created, retrying while CloudStack refuses."""
+        deadline = time.time() + timeout
+        pending = set(cls._all_template_ids)
+        while pending and time.time() < deadline:
+            for template_id in list(pending):
+                if not cls._template_listed(template_id):
+                    pending.discard(template_id)
+                    cls._all_template_ids.discard(template_id)
+                    continue
+                try:
+                    cmd = deleteTemplateAPI.deleteTemplateCmd()
+                    cmd.id = template_id
+                    cmd.zoneid = cls.zone.id
+                    cls.apiClient.deleteTemplate(cmd)
+                except Exception as exc:
+                    logger.info("tearDownClass: template %s not deleted yet: %s"
+                                % (template_id, exc))
+            if pending:
+                time.sleep(10)
+
+    @classmethod
+    def _suite_leftovers(cls, cleanup_refs):
+        """What is still in CloudStack that this suite created, as readable labels."""
+        left = []
+        for vm in cls._list_suite_vms():
+            left.append("VM %s" % vm.id)
+        for template_id in sorted(cls._all_template_ids):
+            if cls._template_listed(template_id):
+                left.append("template %s" % template_id)
+        for snap_id in sorted(cls._all_volume_snapshot_ids):
+            if Snapshot.list(cls.apiClient, id=snap_id, listall=True):
+                left.append("volume snapshot %s" % snap_id)
+        vol_cmd = listVolumesAPI.listVolumesCmd()
+        vol_cmd.listall = True
+        vol_cmd.account = cls.account.name
+        vol_cmd.domainid = cls.domain.id
+        for vol in cls.apiClient.listVolumes(vol_cmd) or []:
+            if getattr(vol, "name", "").startswith(cls._vol_name_prefix):
+                left.append("volume %s (%s)" % (vol.id, vol.name))
+        for pool in (cls.pool, cls.pool2):
+            if pool is None:
+                continue
+            try:
+                if list_storage_pools(cls.apiClient, id=pool.id):
+                    left.append("storage pool %s" % pool.name)
+            except Exception:
+                pass  # no record left: the lookup reports it as missing
+        for obj in cleanup_refs:
+            try:
+                if isinstance(obj, Account):
+                    listed = Account.list(cls.apiClient, id=obj.id, listall=True)
+                elif isinstance(obj, ServiceOffering):
+                    listed = ServiceOffering.list(cls.apiClient, id=obj.id)
+                elif isinstance(obj, DiskOffering):
+                    listed = DiskOffering.list(cls.apiClient, id=obj.id)
+                else:
+                    continue
+            except Exception as exc:
+                # CloudStack's list-by-id APIs commonly return error 431
+                # instead of an empty list after an object is deleted.
+                text = str(exc).lower()
+                if "unable to find" in text or "does not exist" in text:
+                    listed = []
+                else:
+                    raise
+            if listed:
+                left.append("%s %s" % (type(obj).__name__, obj.id))
+        return left
 
     @classmethod
     def _force_expunge_suite_volumes(cls):
@@ -545,7 +682,9 @@ class OntapSnapshotBase(OntapTestBase):
             cmd.expunge = True
             cls.apiClient.destroyVirtualMachine(cmd)
         except Exception as exc:
+            # Keep vm2 tracked so tearDownClass retries it.
             logger.warning("Could not destroy second VM %s: %s" % (cls.vm2.id, exc))
+            return
         cls.vm2 = None
         cls.vm2_ssh = None
 
