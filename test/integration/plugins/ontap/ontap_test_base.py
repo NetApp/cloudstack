@@ -839,12 +839,16 @@ class OntapRestClient:
             resp.get("path") or resp.get("name") or resp.get("qos_policy")
         ):
             records = [resp]
-        wanted = str(file_name)
+        wanted = str(file_name).strip("/")
         for record in records or []:
-            if record.get("name") == wanted or record.get("path") == wanted:
+            candidates = []
+            for value in (record.get("name"), record.get("path")):
+                if not value:
+                    continue
+                text = str(value).strip("/")
+                candidates.extend((text, text.rsplit("/", 1)[-1]))
+            if wanted in candidates:
                 return record
-        if records and len(records) == 1:
-            return records[0]
         return None
 
     def get_qos_policy(self, svm_name, policy_name):
