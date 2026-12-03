@@ -187,6 +187,8 @@ class TestOntapISCSIPoolWithVolumes(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = iscsi_cfg.get("storagePoolTags", "ontap-iscsi")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
