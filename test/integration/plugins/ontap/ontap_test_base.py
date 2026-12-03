@@ -751,6 +751,32 @@ class OntapRestClient:
         return [r for r in data.get("records", [])
                 if r.get("name", "").startswith(prefix)]
 
+    def list_luns_with_clone(self, svm_name, vol_name):
+        """Return LUN records in the FlexVol, each with its ``clone`` object.
+
+        A LUN created as a clone reports ``clone.created_as_clone`` true.  The
+        REST GET does not return ``clone.source``.  ``space.size`` is the LUN
+        size in bytes.
+        """
+        prefix = "/vol/%s/" % vol_name
+        data = self._get("/storage/luns",
+                         params={"svm.name": svm_name,
+                                 "fields": "name,uuid,clone,space.size"})
+        return [r for r in data.get("records", [])
+                if r.get("name", "").startswith(prefix)]
+
+    def delete_snapshot(self, vol_name, snap_name):
+        """Delete one FlexVol snapshot by name.  Returns False if not found."""
+        vol = self.get_volume(vol_name)
+        if not vol:
+            return False
+        for snap in self.list_snapshots(vol_name):
+            if snap.get("name") == snap_name:
+                self._delete("/storage/volumes/%s/snapshots/%s"
+                             % (vol["uuid"], snap["uuid"]))
+                return True
+        return False
+
     def list_lun_maps_for_volume(self, svm_name, vol_name):
         """Return all LUN-map records for LUNs residing in the given FlexVol."""
         prefix = "/vol/%s/" % vol_name
@@ -995,6 +1021,26 @@ class OntapRestClient:
             if status not in (404, 409):
                 raise
         return True
+
+    def get_snapshot_record(self, vol_name, snap_name):
+        """Return the full REST record (all fields) for one FlexVol snapshot.
+
+        Diagnostics only: when ONTAP refuses to delete a snapshot, the record
+        shows what still owns or uses it.  Failures are reported as text rather
+        than hidden, so the log says which lookup failed: the FlexVol, the
+        snapshot, or the REST call itself.
+        """
+        vol = self.get_volume(vol_name)
+        if not vol or not vol.get("uuid"):
+            return "FlexVol '%s' not found" % vol_name
+        data = self._get(
+            "/storage/volumes/%s/snapshots" % vol["uuid"],
+            params={"name": snap_name, "fields": "*"},
+        )
+        records = data.get("records", []) or []
+        if not records:
+            return "no ONTAP snapshot named '%s' on FlexVol '%s'" % (snap_name, vol_name)
+        return records[0]
 
     def list_snapshots(self, vol_name):
         """Return FlexVol snapshot records (name, uuid) for the named volume.
@@ -2734,3 +2780,19 @@ def _wait_for_vm_state(api_client, vm_id, target_state, timeout=120,
                 return vm_obj
         time.sleep(interval)
     return vm_obj
+
+
+def _is_rejected(exc):
+    """True when CloudStack or ONTAP refused the call because another one was in progress."""
+    text = str(exc).lower()
+    return any(token in text for token in (
+        "internal error",
+        "failed to create snapshot",
+        "failed to create instance snapshot",
+        "failed to revert",
+        "another operation",
+        "other active",
+        "try again later",
+        "in progress",
+        "busy",
+    ))
