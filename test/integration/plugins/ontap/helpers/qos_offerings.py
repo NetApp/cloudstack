@@ -28,8 +28,9 @@ an NFS pool on the KVM hosts, then force-deletes the CloudStack pool and
 the ONTAP FlexVol.
 
 Minimum IOPS are applied only on AFF. On FAS the same request must fail
-before ONTAP creates a policy. The API error carries the driver's FAS
-message, so the suites check that text and the absence of a policy.
+before ONTAP creates a policy. The API job reports "Failed to create volume"
+and the volume name, so the suites check that text, a destroyed volume, and
+the absence of a policy.
 createDiskOffering rejects a minimum of 0, so a max-only offering is
 stored with min_iops = 0 after the API create.
 """
@@ -60,9 +61,6 @@ from ontap_test_base import (
 
 logger = logging.getLogger("OntapQosOfferings")
 
-FAS_MIN_IOPS = (
-    "Minimum IOPS must be 0 for FAS. Only a Maximum IOPS limit is supported"
-)
 MIN_ABOVE_MAX = "min IOPS must be less than or equal to the max IOPS"
 MIN_NOT_POSITIVE = "min IOPS must be greater than 0"
 POOL_IOPS_EXCEEDED = "Insufficient IOPS capacity"
@@ -677,8 +675,8 @@ class OntapQosOfferingsBase(OntapTestBase):
         """Create the volume, or require the FAS rejection when min IOPS > 0.
 
         AFF: the volume exists and its QoS policy has the requested IOPS.
-        FAS: createVolume fails with the driver's minimum-IOPS message and
-        ONTAP has no policy for those IOPS.
+        FAS: createVolume fails with the wrapped create error, the volume is
+        left destroyed, and ONTAP has no policy for those IOPS.
         """
         if self.__class__.is_aff or int(miniops) <= 0:
             volume = self._create_volume(
@@ -693,7 +691,20 @@ class OntapQosOfferingsBase(OntapTestBase):
                 self.__class__.pool.id, offering=offering, size=size, name=name,
                 miniops=custom_miniops, maxiops=custom_maxiops,
             )
-        self.assertIn(FAS_MIN_IOPS, str(caught.exception))
+        error = str(caught.exception)
+        self.assertIn("Failed to create volume", error)
+        self.assertIn(name, error)
+
+        cmd = listVolumesAPI.listVolumesCmd()
+        cmd.name = name
+        cmd.listall = True
+        cmd.zoneid = self.zone.id
+        matches = [v for v in (self.apiClient.listVolumes(cmd) or [])
+                   if getattr(v, "name", None) == name]
+        self.assertTrue(matches, "rejected volume %s was not recorded" % name)
+        self.assertIn(str(matches[0].state).lower(),
+                      ("destroy", "destroyed", "expunging", "expunged"))
+
         self._delete_volumes_named(name)
         self._assert_policy_absent(miniops, maxiops)
         return None
