@@ -200,12 +200,85 @@ def _is_rejected(exc):
         "another operation",
         "other active",
         "try again later",
+        "try again after",
+        "clones backed by snapshots",
         "in progress",
         "busy",
     ))
 
 
-def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=3, pause=15):
+def _is_delete_rejected(exc):
+    """True when a snapshot delete failed in a way that clears on its own.
+
+    ONTAP refuses to delete a snapshot that is still locked after a file
+    restore, but the API only returns the generic "Failed to delete ..."
+    text, so those are matched too.
+    """
+    text = str(exc).lower()
+    return any(token in text for token in (
+        "has not expired or is locked",
+        "failed to delete instance snapshot",
+        "failed to delete snapshot",
+        "other active",
+    ))
+
+
+def _delete_with_lock_retry(delete_fn, attempts=10, pause=20):
+    """Run a snapshot delete, retrying while ONTAP still holds the snapshot.
+
+    Any other error is raised at once.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return delete_fn()
+        except Exception as exc:
+            if attempt == attempts or not _is_delete_rejected(exc):
+                raise
+            logger.warning("snapshot delete rejected, retry %d/%d: %s",
+                           attempt, attempts, exc)
+            time.sleep(pause)
+
+
+def _create_with_retry(create_fn, attempts=6, pause=20):
+    """Run a snapshot create, retrying while CloudStack or ONTAP rejects it.
+
+    Any other error is raised at once.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return create_fn()
+        except Exception as exc:
+            if attempt == attempts or not _is_rejected(exc):
+                raise
+            logger.warning("snapshot create rejected, retry %d/%d: %s",
+                           attempt, attempts, exc)
+            time.sleep(pause)
+
+
+def _run_concurrent_with_retry(*callables, attempts=6, pause=20):
+    """Like _run_concurrent, but re-runs only the calls that were rejected.
+
+    A call that succeeded is kept and not repeated. Returns the same
+    [(result, exception)] list as _run_concurrent.
+    """
+    results = [(None, None)] * len(callables)
+    pending = list(range(len(callables)))
+    for attempt in range(1, attempts + 1):
+        batch = _run_concurrent(*(callables[i] for i in pending))
+        still_pending = []
+        for i, (result, exc) in zip(pending, batch):
+            results[i] = (result, exc)
+            if exc is not None and _is_rejected(exc) and attempt < attempts:
+                still_pending.append(i)
+        pending = still_pending
+        if not pending:
+            break
+        logger.warning("concurrent call rejected, retry %d/%d", attempt, attempts)
+        time.sleep(pause)
+    return results
+
+
+def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=6, pause=20):
     """Run a snapshot and a revert together.
 
     A call that is rejected is retried on its own. A call that already
@@ -614,13 +687,13 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         """
         for snap_id in self._vm_snapshot_ids:
             try:
-                VmSnapshot.deleteVMSnapshot(self.apiClient, snap_id)
+                _delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(self.apiClient, snap_id))
             except Exception as exc:
                 logger.warning("tearDown: VM snapshot %s: %s" % (snap_id, exc))
         self._delete_failed_vm_snapshots()
         for snap_id in self._volume_snapshot_ids:
             try:
-                Snapshot({"id": snap_id}).delete(self.apiClient)
+                _delete_with_lock_retry(lambda: Snapshot({"id": snap_id}).delete(self.apiClient))
             except Exception as exc:
                 logger.warning("tearDown: volume snapshot %s: %s" % (snap_id, exc))
         for vol_id in self._extra_volume_ids:
@@ -657,7 +730,7 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
             if snap is None:
                 continue
             try:
-                VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id)
+                _delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id))
             except Exception as exc:
                 logger.warning("tearDownClass: VM snapshot %s: %s" % (snap.id, exc))
         cls.vm_snap_running = None
@@ -673,7 +746,7 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         if snap is None:
             return
         try:
-            Snapshot({"id": snap.id}).delete(cls.apiClient)
+            _delete_with_lock_retry(lambda: Snapshot({"id": snap.id}).delete(cls.apiClient))
         except Exception as exc:
             logger.warning("tearDownClass: volume snapshot %s: %s" % (snap.id, exc))
         cls.data_snap_older = None
@@ -706,7 +779,7 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
 
     def _delete_volume_snapshot_while_running(self, vm, snap, ontap_names, token):
         """Delete a volume snapshot while its VM is still running."""
-        Snapshot({"id": snap.id}).delete(self.apiClient)
+        _delete_with_lock_retry(lambda: Snapshot({"id": snap.id}).delete(self.apiClient))
         if snap.id in self._volume_snapshot_ids:
             self._volume_snapshot_ids.remove(snap.id)
         names = set(ontap_names)
@@ -720,7 +793,7 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
 
     def _delete_vm_snapshot_while_running(self, vm, snap, ontap_names, token):
         """Delete a VM snapshot while that VM is still running."""
-        VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
+        _delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id))
         if snap.id in self._vm_snapshot_ids:
             self._vm_snapshot_ids.remove(snap.id)
         names = set(ontap_names)
@@ -876,16 +949,18 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         return False
 
     def _take_volume_snapshot(self, volume_id):
-        snap = Snapshot.create(self.apiClient, volume_id,
-                               account=self.account.name, domainid=self.domain.id)
+        snap = _create_with_retry(
+            lambda: Snapshot.create(self.apiClient, volume_id,
+                                    account=self.account.name, domainid=self.domain.id))
         self._volume_snapshot_ids.append(snap.id)
         self.assertEqual(snap.state, "BackedUp",
                          "Volume snapshot %s is %s, expected BackedUp" % (snap.id, snap.state))
         return snap
 
     def _take_vm_snapshot(self, vm_id):
-        snap = VmSnapshot.create(self.apiClient, vm_id, snapshotmemory="false",
-                                 name="ontap_%d" % random.randint(0, 999999))
+        snap = _create_with_retry(
+            lambda: VmSnapshot.create(self.apiClient, vm_id, snapshotmemory="false",
+                                      name="ontap_%d" % random.randint(0, 999999)))
         self._vm_snapshot_ids.append(snap.id)
         self.assertEqual(snap.state, "Ready",
                          "VM snapshot %s is %s, expected Ready" % (snap.id, snap.state))
@@ -913,7 +988,7 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
                 continue
             for snap in stale:
                 try:
-                    VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
+                    _delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id))
                 except Exception as exc:
                     logger.warning("tearDown: failed VM snapshot %s: %s"
                                    % (snap.id, exc))
@@ -1695,7 +1770,7 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         vm = self._require_snapshot_vm()
         vm2 = self._require_second_vm()
         before = self._ontap_snap_names()
-        results = _run_concurrent(
+        results = _run_concurrent_with_retry(
             lambda: VmSnapshot.create(self.apiClient, vm.id, snapshotmemory="false",
                                       name="ontap_cc_a_%d" % random.randint(0, 99999)),
             lambda: VmSnapshot.create(self.apiClient, vm2.id, snapshotmemory="false",
