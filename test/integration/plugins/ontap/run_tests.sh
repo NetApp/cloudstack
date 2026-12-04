@@ -39,6 +39,13 @@ FILTER="${1:-all}"
 
 if [[ -x ${ONTAP_DIR}/.venv/bin/python ]]; then
     PYTHON=${ONTAP_DIR}/.venv/bin/python
+    # Always install the pinned dependencies (a no-op when they already
+    # match). Guest SSH needs paramiko<4 for the CentOS 5.5 guest.
+    echo "==> Installing pinned Python dependencies from requirements.txt"
+    if ! ${PYTHON} -m pip install -q -r ${ONTAP_DIR}/requirements.txt; then
+        echo "Unable to install ${ONTAP_DIR}/requirements.txt into ${ONTAP_DIR}/.venv" >&2
+        exit 1
+    fi
 else
     PYTHON=python3
 fi

@@ -131,6 +131,31 @@ logger = logging.getLogger("TestOntapVMVolumeAttach")
 TAG = "vm_volume_workflow"
 
 
+def _delete_vm_snapshot_with_retry(api_client, snap_id, attempts=6, pause=30):
+    """Delete a VM snapshot, retrying while ONTAP still holds the FlexVol snapshot.
+
+    Right after a revert ONTAP can report the snapshot as "not expired or is
+    locked" for a short while, so the delete is retried before it is failed.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return VmSnapshot.deleteVMSnapshot(api_client, snap_id)
+        except Exception as exc:
+            text = str(exc).lower()
+            retryable = any(token in text for token in (
+                "failed to delete instance snapshot",
+                "not expired",
+                "locked",
+                "other active",
+                "try again",
+            ))
+            if not retryable or attempt == attempts:
+                raise
+            logger.warning("VM snapshot delete rejected, retry %d/%d: %s",
+                           attempt, attempts, exc)
+            time.sleep(pause)
+
+
 # ---------------------------------------------------------------------------
 # Test data
 # ---------------------------------------------------------------------------
@@ -552,7 +577,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
 
     def _delete_vm_snapshot_while_running(self, vm, snap, ontap_names, token):
         """Delete a VM snapshot while that VM is still running."""
-        VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
+        _delete_vm_snapshot_with_retry(self.apiClient, snap.id)
         if snap.id in self._vm_snapshot_ids:
             self._vm_snapshot_ids.remove(snap.id)
         names = set(ontap_names)
@@ -1981,7 +2006,7 @@ def _is_rejected(exc):
     ))
 
 
-def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=3, pause=15):
+def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=6, pause=30):
     """Run a snapshot and a revert together.
 
     A call that is rejected is retried on its own. A call that already

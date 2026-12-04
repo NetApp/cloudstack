@@ -1291,7 +1291,9 @@ class TestOntapISCSIPoolWithVolumes(OntapTestBase):
             self.assertTrue(
                 self._kvm_run(
                     host_ip,
-                    "if [ -L '%s' ]; then echo SYMLINK; fi" % quoted
+                    "for i in $(seq 1 30); do "
+                    "if [ -L '%s' ]; then echo SYMLINK; break; fi; "
+                    "sleep 1; done" % quoted
                 ),
                 "[%s] expected iSCSI by-path symlink was not found at %s"
                 % (label, by_path)
