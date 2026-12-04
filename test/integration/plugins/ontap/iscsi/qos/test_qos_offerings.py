@@ -18,8 +18,9 @@
 """
 QoS offering coverage for a NetApp ONTAP iSCSI primary pool.
 
-Disk offerings cover no IOPS, max only, min and max, min only, custom
-size, custom IOPS, thin/sparse/fat, a shared policy, and resize. Compute
+Disk offerings cover max only, min and max, min only, custom
+size, custom IOPS, thin/sparse/fat, a shared policy, and resize. A disk
+with no IOPS is checked by the iSCSI volume lifecycle test. Compute
 offerings cover a fixed offering, an offering that carries its own IOPS,
 one bound to a disk offering, a strict offering, a custom offering, and
 custom IOPS supplied at deploy. Root and data disks are also checked
@@ -31,35 +32,34 @@ then the ONTAP LUN and any unused QoS policy. tearDownClass still
 force-deletes the pool and the FlexVol.
 
 Workflow:
-  01  Fixed disk, no IOPS
-  02  Fixed disk, maximum IOPS only
-  03  Fixed disk, minimum and maximum IOPS
-  04  Fixed disk, minimum IOPS only
-  05  Custom-size disk with fixed IOPS
-  06  Custom IOPS, maximum only
-  07  Custom IOPS, minimum and maximum
-  08  Custom size and custom IOPS
-  09  Thin, sparse, and fat disks keep maximum IOPS
-  10  Two volumes share one policy until the last delete
-  11  Resize onto a disk offering with a higher maximum
-  12  Resize onto a disk offering without IOPS
-  13  Reject a disk offering whose minimum exceeds its maximum
-  14  Reject a disk offering whose minimum is zero
-  15  Reject custom IOPS whose minimum exceeds the maximum
-  16  Reject a minimum that exceeds the pool IOPS capacity
-  17  Fixed compute offering with an override QoS disk
-  18  Compute offering that carries its own maximum IOPS
-  19  Compute offering bound to a QoS disk
-  20  Strict compute offering rejects a different override disk
-  21  Custom compute offering with a bound QoS disk
-  22  Custom compute offering with a custom-size, custom-IOPS root disk
-  23  Compute offering with custom IOPS supplied at deploy
-  24  Root disk without IOPS and a data disk with IOPS
-  25  Root and data disks use different policies
-  26  Hypervisor rate limits do not create an ONTAP policy
-  27  Constrained custom compute with a fixed-IOPS root disk
-  28  Constrained custom compute with custom IOPS at deploy
-  29  Rejected resize keeps the original policy and IOPS
+  01  Fixed disk, maximum IOPS only
+  02  Fixed disk, minimum and maximum IOPS
+  03  Fixed disk, minimum IOPS only
+  04  Custom-size disk with fixed IOPS
+  05  Custom IOPS, maximum only
+  06  Custom IOPS, minimum and maximum
+  07  Custom size and custom IOPS
+  08  Thin, sparse, and fat disks keep maximum IOPS
+  09  Two volumes share one policy until the last delete
+  10  Resize onto a disk offering with a higher maximum
+  11  Resize onto a disk offering without IOPS
+  12  Reject a disk offering whose minimum exceeds its maximum
+  13  Reject a disk offering whose minimum is zero
+  14  Reject custom IOPS whose minimum exceeds the maximum
+  15  Reject a minimum that exceeds the pool IOPS capacity
+  16  Fixed compute offering with an override QoS disk
+  17  Compute offering that carries its own maximum IOPS
+  18  Compute offering bound to a QoS disk
+  19  Strict compute offering rejects a different override disk
+  20  Custom compute offering with a bound QoS disk
+  21  Custom compute offering with a custom-size, custom-IOPS root disk
+  22  Compute offering with custom IOPS supplied at deploy
+  23  Root disk without IOPS and a data disk with IOPS
+  24  Root and data disks use different policies
+  25  Hypervisor rate limits do not create an ONTAP policy
+  26  Constrained custom compute with a fixed-IOPS root disk
+  27  Constrained custom compute with custom IOPS at deploy
+  28  Rejected resize keeps the original policy and IOPS
 
 Prerequisites:
   - CloudStack management server with the NetApp ONTAP plugin deployed
@@ -188,33 +188,26 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_01_fixed_disk_without_iops(self):
-        """A fixed disk with no IOPS creates the volume and no ONTAP policy."""
-        offering = self._disk_offering()
-        volume = self._create_volume(self.__class__.pool.id, offering=offering)
-        self._assert_no_qos(volume)
-
-    @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_02_fixed_disk_max_iops_only(self):
+    def test_01_fixed_disk_max_iops_only(self):
         """A fixed disk with only a maximum maps to cs_0_to_{max}."""
         offering = self._disk_offering(miniops=0, maxiops=410, zero_min=True)
         volume = self._create_volume(self.__class__.pool.id, offering=offering)
         self._assert_qos(volume, 0, 410)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_03_fixed_disk_min_and_max_iops(self):
+    def test_02_fixed_disk_min_and_max_iops(self):
         """Min and max IOPS are applied on AFF and rejected on FAS."""
         offering = self._disk_offering(miniops=120, maxiops=460)
         self._create_min_iops_volume(offering, 120, 460)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_04_fixed_disk_min_iops_only(self):
+    def test_03_fixed_disk_min_iops_only(self):
         """A minimum with no maximum is applied on AFF and rejected on FAS."""
         offering = self._disk_offering(miniops=180, maxiops=180, zero_max=True)
         self._create_min_iops_volume(offering, 180, 0)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_05_custom_size_disk_with_fixed_iops(self):
+    def test_04_custom_size_disk_with_fixed_iops(self):
         """A custom-size disk keeps the IOPS written on the offering."""
         offering = self._disk_offering(
             custom_size=True, miniops=0, maxiops=470, zero_min=True
@@ -223,7 +216,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(volume, 0, 470)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_06_custom_iops_disk_max_only(self):
+    def test_05_custom_iops_disk_max_only(self):
         """Custom IOPS with a zero minimum stores only the maximum."""
         offering = self._disk_offering(custom_iops=True)
         volume = self._create_volume(
@@ -232,7 +225,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(volume, 0, 480)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_07_custom_iops_disk_min_and_max(self):
+    def test_06_custom_iops_disk_min_and_max(self):
         """Custom min and max IOPS are applied on AFF and rejected on FAS."""
         offering = self._disk_offering(custom_iops=True)
         self._create_min_iops_volume(
@@ -240,7 +233,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         )
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_08_custom_size_and_custom_iops(self):
+    def test_07_custom_size_and_custom_iops(self):
         """Size and IOPS can both be chosen when the volume is created."""
         offering = self._disk_offering(custom_size=True, custom_iops=True)
         volume = self._create_volume(
@@ -250,7 +243,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(volume, 0, 500)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_09_provisioning_types_keep_iops(self):
+    def test_08_provisioning_types_keep_iops(self):
         """Thin, sparse, and fat disks still receive a max-only QoS policy."""
         for provisioning, max_iops in (("thin", 511), ("sparse", 512), ("fat", 513)):
             offering = self._disk_offering(
@@ -263,7 +256,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
             self._assert_policy_absent(0, max_iops)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_10_shared_policy_survives_until_last_volume(self):
+    def test_09_shared_policy_survives_until_last_volume(self):
         """Two volumes with the same IOPS share a policy until both are gone."""
         offering = self._disk_offering(miniops=0, maxiops=610, zero_min=True)
         first = self._create_volume(self.__class__.pool.id, offering=offering)
@@ -280,7 +273,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_policy_absent(0, 610)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_11_resize_replaces_qos_policy(self):
+    def test_10_resize_replaces_qos_policy(self):
         """Resizing onto another disk offering replaces the QoS policy."""
         original = self._disk_offering(disksize=1, miniops=0, maxiops=415, zero_min=True)
         resized = self._disk_offering(disksize=2, miniops=0, maxiops=825, zero_min=True)
@@ -292,7 +285,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_policy_absent(0, 415)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_12_resize_clears_qos_policy(self):
+    def test_11_resize_clears_qos_policy(self):
         """Resizing onto a disk offering without IOPS removes the policy."""
         original = self._disk_offering(disksize=1, miniops=0, maxiops=430, zero_min=True)
         cleared = self._disk_offering(disksize=2)
@@ -304,7 +297,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_policy_absent(0, 430)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_13_reject_disk_offering_min_above_max(self):
+    def test_12_reject_disk_offering_min_above_max(self):
         """A disk offering whose minimum exceeds its maximum is rejected."""
         with self.assertRaises(Exception) as caught:
             DiskOffering.create(self.apiClient, {
@@ -318,7 +311,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self.assertIn(MIN_ABOVE_MAX, str(caught.exception))
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_14_reject_disk_offering_min_iops_zero(self):
+    def test_13_reject_disk_offering_min_iops_zero(self):
         """The disk-offering API rejects a minimum of zero when a maximum is set."""
         with self.assertRaises(Exception) as caught:
             DiskOffering.create(self.apiClient, {
@@ -332,7 +325,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self.assertIn(MIN_NOT_POSITIVE, str(caught.exception))
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_15_reject_custom_iops_min_above_max(self):
+    def test_14_reject_custom_iops_min_above_max(self):
         """Custom IOPS on the volume are rejected when min is above max."""
         offering = self._disk_offering(custom_iops=True)
         name = self._new_volume_name()
@@ -345,7 +338,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._delete_volumes_named(name)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_16_reject_pool_iops_capacity(self):
+    def test_15_reject_pool_iops_capacity(self):
         """A minimum above the pool IOPS capacity is rejected on AFF."""
         if not self.__class__.is_aff:
             self.skipTest("Pool IOPS capacity is enforced on minimum IOPS, which FAS rejects earlier")
@@ -384,7 +377,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_17_fixed_compute_override_qos_disk(self):
+    def test_16_fixed_compute_override_qos_disk(self):
         """A fixed compute offering plus an override disk applies that disk's QoS."""
         root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=440, zero_min=True)
         compute = self._fixed_compute()
@@ -392,14 +385,14 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 440)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_18_compute_offering_with_its_own_iops(self):
+    def test_17_compute_offering_with_its_own_iops(self):
         """IOPS set on the compute offering are applied to its implicit root disk."""
         compute = self._fixed_compute(miniops=0, maxiops=450)
         vm = self._deploy(compute)
         self._assert_qos(self._root_volume(vm), 0, 450)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_19_compute_bound_to_qos_disk(self):
+    def test_18_compute_bound_to_qos_disk(self):
         """A compute offering bound to a disk offering uses that disk's QoS."""
         root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=455, zero_min=True)
         compute = self._fixed_compute(disk=root_disk)
@@ -407,7 +400,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 455)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_20_strict_compute_rejects_disk_override(self):
+    def test_19_strict_compute_rejects_disk_override(self):
         """A strict compute offering rejects a different disk at deploy."""
         bound = self._disk_offering(disksize=8, miniops=0, maxiops=465, zero_min=True)
         override = self._disk_offering(disksize=8, miniops=0, maxiops=475, zero_min=True)
@@ -419,7 +412,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self.assertIn(STRICT_DISK_OVERRIDE, error)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_21_custom_compute_with_qos_disk(self):
+    def test_20_custom_compute_with_qos_disk(self):
         """A custom compute offering deploys with the QoS of its bound disk."""
         root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=485, zero_min=True)
         compute = self._custom_compute(root_disk)
@@ -431,7 +424,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 485)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_22_custom_compute_custom_root_disk(self):
+    def test_21_custom_compute_custom_root_disk(self):
         """Custom CPU and a custom root disk apply the IOPS given at deploy."""
         root_disk = self._disk_offering(custom_size=True, custom_iops=True)
         compute = self._custom_compute(root_disk)
@@ -448,7 +441,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 540)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_23_custom_iops_on_compute_offering(self):
+    def test_22_custom_iops_on_compute_offering(self):
         """A compute offering with custom IOPS takes min and max from deploy details."""
         compute = self._fixed_compute(custom_iops=True)
         vm = self._deploy(compute, details={
@@ -458,7 +451,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 530)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_24_root_without_iops_and_qos_data_disk(self):
+    def test_23_root_without_iops_and_qos_data_disk(self):
         """A plain root disk stays unlimited while the attached data disk has a policy."""
         root_disk = self._disk_offering(disksize=8)
         data_disk = self._disk_offering(miniops=0, maxiops=545, zero_min=True)
@@ -470,7 +463,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(data, 0, 545)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_25_root_and_data_use_different_policies(self):
+    def test_24_root_and_data_use_different_policies(self):
         """Root and data disks keep the different policies from their offerings."""
         root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=550, zero_min=True)
         data_disk = self._disk_offering(miniops=0, maxiops=560, zero_min=True)
@@ -483,14 +476,14 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 550)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_26_hypervisor_rate_limits_do_not_create_ontap_policy(self):
+    def test_25_hypervisor_rate_limits_do_not_create_ontap_policy(self):
         """Hypervisor byte and IOPS rates are not an ONTAP QoS policy."""
         offering = self._disk_offering(bytesreadrate=1048576)
         volume = self._create_volume(self.__class__.pool.id, offering=offering)
         self._assert_no_qos(volume)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_27_constrained_compute_fixed_iops(self):
+    def test_26_constrained_compute_fixed_iops(self):
         """Constrained CPU and memory deploy with the bound disk's fixed IOPS.
 
         CPU speed is saved on the offering. The deployer picks a CPU count
@@ -512,7 +505,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         self._assert_qos(self._root_volume(vm), 0, 570)
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_28_constrained_compute_custom_iops(self):
+    def test_27_constrained_compute_custom_iops(self):
         """Constrained CPU and memory deploy with IOPS chosen at deploy.
 
         CPU speed stays the value saved on the offering. The deployer picks
@@ -538,7 +531,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_qos"], required_hardware=True)
-    def test_29_rejected_resize_keeps_original_qos(self):
+    def test_28_rejected_resize_keeps_original_qos(self):
         """A resize the driver rejects keeps the original policy and IOPS.
 
         The volume sits on a pool whose IOPS capacity (100) is below the

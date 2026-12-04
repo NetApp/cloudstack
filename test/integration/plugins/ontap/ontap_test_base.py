@@ -1961,6 +1961,54 @@ class OntapTestBase(cloudstackTestCase):
         vols = self.apiClient.listVolumes(cmd) or []
         return vols[0] if vols else None
 
+    def _qos_backend_record(self, volume, pool_name, protocol):
+        """Return the ONTAP file or LUN that backs a CloudStack volume."""
+        if protocol == "NFS3":
+            path = getattr(volume, "path", None)
+            if not path:
+                return None
+            return self.ontap.get_nfs_file(pool_name, path)
+        lun_path = "/vol/%s/%s" % (pool_name, volume.name.replace("-", "_"))
+        return self.ontap.get_lun(self.svm_name, lun_path)
+
+    def _assert_volume_has_no_qos(self, volume, pool_name, protocol):
+        """A disk with no IOPS stays at 0/0 and has no ONTAP qos_policy.
+
+        NFS reads the qcow2 file on the FlexVol. iSCSI reads the LUN.
+        The FlexVol, export policy, and a LUN count do not show this.
+        """
+        current = volume
+        deadline = time.time() + 120
+        last = "missing"
+        while time.time() < deadline:
+            listed = self._get_cs_volume(volume.id)
+            if listed is not None:
+                current = listed
+                last = getattr(current, "state", "")
+                if str(last).lower() == "ready":
+                    break
+            time.sleep(5)
+        else:
+            self.fail(
+                "volume %s did not become Ready (last state %s)"
+                % (volume.id, last)
+            )
+        self.assertEqual(int(getattr(current, "miniops", 0) or 0), 0)
+        self.assertEqual(int(getattr(current, "maxiops", 0) or 0), 0)
+
+        deadline = time.time() + 90
+        seen = "missing"
+        while time.time() < deadline:
+            current = self._get_cs_volume(volume.id) or current
+            record = self._qos_backend_record(current, pool_name, protocol)
+            if record is not None:
+                policy = record.get("qos_policy") or {}
+                seen = policy.get("name") if isinstance(policy, dict) else policy
+                if not seen or str(seen).lower() == "none":
+                    return current
+            time.sleep(5)
+        self.fail("volume %s still has QoS policy %s" % (volume.id, seen))
+
     def _volume_exists_in_cs(self, vol_id):
         """Return True if the volume is still listed by CloudStack."""
         return self._get_cs_volume(vol_id) is not None

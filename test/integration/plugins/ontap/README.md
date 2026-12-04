@@ -440,7 +440,7 @@ The suite asks ONTAP which platform it is running on (`OntapRestClient.is_all_fl
 
 - **MySQL access:** the API rejects a disk offering with a minimum of 0, so for max-only offerings the test sets `min_iops` / `max_iops` in the `disk_offering` table afterwards. This uses the `dbSvr` entry in `ontap.cfg`.
 - **VM cases:** need a ready KVM template and a routing host in the cluster, plus a guest network in an advanced zone. Without them those cases skip.
-- **Pool IOPS capacity cases:** `test_16_reject_pool_iops_capacity` and `test_29_rejected_resize_keeps_original_qos` each create and delete a second pool with `capacityiops=100`. Both skip on FAS.
+- **Pool IOPS capacity cases:** `test_15_reject_pool_iops_capacity` and `test_28_rejected_resize_keeps_original_qos` each create and delete a second pool with `capacityiops=100`. Both skip on FAS.
 - **Disabled protocol:** the suite skips when its protocol has `enabled` set to false under `storagePool.protocols` in `ontap.cfg`.
 
 ### Cleanup
