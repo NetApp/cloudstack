@@ -231,7 +231,9 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
         Verifies:
           - pool.state is Up
           - createVolume returns a non-None volume object
+          - CloudStack miniops and maxiops are 0
           - ONTAP: at least one LUN exists in the pool's FlexVol
+          - ONTAP: that LUN has no qos_policy
         """
         pool = self._create_pool()
         self.__class__.pool = pool
@@ -251,6 +253,10 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
             len(luns) > 0,
             "No LUNs found in ONTAP FlexVol '%s' after volume creation" % pool.name
         )
+
+        # The suite disk offering has no IOPS. list_luns_in_volume does not
+        # return qos_policy, so read the LUN and require none.
+        self._assert_volume_has_no_qos(vol, pool.name, "ISCSI")
 
     # ------------------------------------------------------------------
     # Step 02 - Delete volume; LUN must be removed from ONTAP
