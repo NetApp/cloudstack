@@ -74,7 +74,10 @@ Running:
       test/integration/plugins/ontap/iscsi/qos/test_qos_offerings.py -v
 """
 
+import base64
+import logging
 import random
+import unittest
 
 from nose.plugins.attrib import attr
 
@@ -91,6 +94,10 @@ from helpers.qos_offerings import (
     POOL_IOPS_EXCEEDED,
     STRICT_DISK_OVERRIDE,
 )
+from helpers.template_cache_base import template_cache_capacity_bytes
+from ontap_test_base import OntapRestClient, get_datacenter_config
+
+logger = logging.getLogger("TestOntapISCSIQosOfferings")
 
 
 class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
@@ -99,6 +106,82 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
     PROTOCOL_CFG_KEY = "iscsi"
     POOL_URL_SCHEME = "iscsi"
     _vol_name_prefix = "QosIscsi"
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestOntapISCSIQosOfferings, cls).setUpClass()
+        testclient = super(
+            TestOntapISCSIQosOfferings, cls
+        ).getClsTestClient()
+        cls.apiClient = testclient.getApiClient()
+        cls.dbConnection = testclient.getDbConnection()
+        config = get_datacenter_config(testclient, cls)
+
+        ontap_cfg = config.get("ontap", {})
+        pool_cfg = config.get("storagePool", {})
+        iscsi_cfg = pool_cfg.get("protocols", {}).get("iscsi", {})
+        if not iscsi_cfg.get("enabled", True):
+            raise unittest.SkipTest(
+                "iSCSI tests disabled in ontap.cfg "
+                "(set protocols.iscsi.enabled=true to enable)"
+            )
+
+        cls.config_data = config
+        cls.svm_name = ontap_cfg.get("svmName", "")
+        cls.ontap = OntapRestClient(
+            ontap_cfg.get("storageIP", ""),
+            ontap_cfg.get("username", ""),
+            ontap_cfg.get("password", ""),
+        )
+        cls.pool_tag = "%s-qos-%d" % (
+            iscsi_cfg.get("storagePoolTags", "ontap"),
+            random.randint(0, 99999),
+        )
+        cls.volume = None
+        cls.volume2 = None
+        cls.extra_volumes = []
+        cls.vm = None
+        cls._account_spec = {
+            "email": "ontap-qos@test.com",
+            "firstname": "ONTAP",
+            "lastname": "QoS",
+            "username": "ontap_qos_%d" % random.randint(0, 99999),
+            "password": "password",
+        }
+        cls.testdata = {
+            "primaryStorage": {
+                "scope": pool_cfg.get("storagePoolScope", "CLUSTER"),
+                "provider": pool_cfg.get("storagePoolProvider", "NetApp ONTAP"),
+                "capacitybytes": template_cache_capacity_bytes(pool_cfg),
+                "details": {
+                    "username": ontap_cfg.get("username", ""),
+                    "password": base64.b64encode(
+                        ontap_cfg.get("password", "").encode()
+                    ).decode(),
+                    "svmName": cls.svm_name,
+                    "protocol": "ISCSI",
+                    "storageIP": ontap_cfg.get("storageIP", ""),
+                },
+            },
+        }
+        cls._setup_cloudstack_resources(config, cls._account_spec)
+        cls._discover_vm_deploy_resources()
+        cls.is_aff = cls.ontap.is_all_flash()
+        logger.info(
+            "ONTAP QoS platform for iSCSI is %s",
+            "AFF" if cls.is_aff else "FAS",
+        )
+        cls.pool = cls._create_qos_pool()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._destroy_vm_if_present()
+        for volume in cls._all_tracked_volumes():
+            cls._cleanup_tracked_volume(volume)
+        cls.volume = None
+        cls.volume2 = None
+        cls.extra_volumes = []
+        super(TestOntapISCSIQosOfferings, cls).tearDownClass()
 
     # ------------------------------------------------------------------
     # Disk offerings
@@ -204,7 +287,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         volume = self._create_volume(self.__class__.pool.id, offering=original)
         self._assert_qos(volume, 0, 415)
         self._resize_volume(volume.id, disk_offering=resized)
-        self._wait_ready(volume.id, timeout=600)
+        self._wait_ready(volume.id, timeout=120)
         self._assert_qos(volume, 0, 825)
         self._assert_policy_absent(0, 415)
 
@@ -216,7 +299,7 @@ class TestOntapISCSIQosOfferings(qos.OntapQosOfferingsBase):
         volume = self._create_volume(self.__class__.pool.id, offering=original)
         self._assert_qos(volume, 0, 430)
         self._resize_volume(volume.id, disk_offering=cleared)
-        self._wait_ready(volume.id, timeout=600)
+        self._wait_ready(volume.id, timeout=120)
         self._assert_no_qos(volume)
         self._assert_policy_absent(0, 430)
 

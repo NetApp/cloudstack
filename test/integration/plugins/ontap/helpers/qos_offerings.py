@@ -15,17 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared fixtures and helpers for the NFS3 and iSCSI QoS offering suites.
+"""Shared helpers for the NFS3 and iSCSI QoS offering suites.
 
 This module holds no test cases. The cases live in
 nfs3/qos/test_qos_offerings.py and iscsi/qos/test_qos_offerings.py, which
-subclass OntapQosOfferingsBase.
+subclass OntapQosOfferingsBase. Each of those files owns setUpClass and
+tearDownClass.
 
-Each test is independent. setUpClass creates one cluster pool. tearDown
-removes that test's CloudStack VMs and volumes, then the ONTAP LUN or NFS
-file and any QoS policy those volumes no longer use. tearDownClass unmounts
-an NFS pool on the KVM hosts, then force-deletes the CloudStack pool and
-the ONTAP FlexVol.
+Each test is independent. tearDown removes that test's CloudStack VMs and
+volumes, then the ONTAP LUN or NFS file and any QoS policy those volumes no
+longer use.
 
 Minimum IOPS are applied only on AFF. On FAS the same request must fail
 before ONTAP creates a policy. The API job reports "Failed to create volume"
@@ -35,11 +34,9 @@ createDiskOffering rejects a minimum of 0, so a max-only offering is
 stored with min_iops = 0 after the API create.
 """
 
-import base64
 import logging
 import random
 import time
-import unittest
 
 from marvin.cloudstackAPI import (
     attachVolume as attachVolumeAPI,
@@ -54,10 +51,7 @@ from marvin.cloudstackAPI import (
 from marvin.lib.base import DiskOffering, ServiceOffering, StoragePool
 from marvin.lib.common import list_storage_pools
 
-from helpers.template_cache_base import template_cache_capacity_bytes
-from ontap_test_base import (
-    OntapRestClient, OntapTestBase, _list_vms_cmd, get_datacenter_config,
-)
+from ontap_test_base import OntapTestBase, _list_vms_cmd
 
 logger = logging.getLogger("OntapQosOfferings")
 
@@ -74,69 +68,6 @@ class OntapQosOfferingsBase(OntapTestBase):
     PROTOCOL_CFG_KEY = "nfs3"
     POOL_URL_SCHEME = "nfs"
     _vol_name_prefix = "QosVol"
-
-    @classmethod
-    def setUpClass(cls):
-        super(OntapQosOfferingsBase, cls).setUpClass()
-        testclient = super(OntapQosOfferingsBase, cls).getClsTestClient()
-        cls.apiClient = testclient.getApiClient()
-        cls.dbConnection = testclient.getDbConnection()
-        config = get_datacenter_config(testclient, cls)
-
-        ontap_cfg = config.get("ontap", {})
-        pool_cfg = config.get("storagePool", {})
-        proto_cfg = pool_cfg.get("protocols", {}).get(cls.PROTOCOL_CFG_KEY, {})
-        if not proto_cfg.get("enabled", True):
-            raise unittest.SkipTest(
-                "%s tests disabled in ontap.cfg" % cls.PROTOCOL
-            )
-
-        cls.config_data = config
-        cls.svm_name = ontap_cfg.get("svmName", "")
-        cls.ontap = OntapRestClient(
-            ontap_cfg.get("storageIP", ""),
-            ontap_cfg.get("username", ""),
-            ontap_cfg.get("password", ""),
-        )
-        cls.pool_tag = "%s-qos-%d" % (
-            proto_cfg.get("storagePoolTags", "ontap"),
-            random.randint(0, 99999),
-        )
-        cls.volume = None
-        cls.volume2 = None
-        cls.extra_volumes = []
-        cls.vm = None
-        cls._account_spec = {
-            "email": "ontap-qos@test.com",
-            "firstname": "ONTAP",
-            "lastname": "QoS",
-            "username": "ontap_qos_%d" % random.randint(0, 99999),
-            "password": "password",
-        }
-        cls.testdata = {
-            "primaryStorage": {
-                "scope": pool_cfg.get("storagePoolScope", "CLUSTER"),
-                "provider": pool_cfg.get("storagePoolProvider", "NetApp ONTAP"),
-                "capacitybytes": template_cache_capacity_bytes(pool_cfg),
-                "details": {
-                    "username": ontap_cfg.get("username", ""),
-                    "password": base64.b64encode(
-                        ontap_cfg.get("password", "").encode()
-                    ).decode(),
-                    "svmName": cls.svm_name,
-                    "protocol": cls.PROTOCOL,
-                    "storageIP": ontap_cfg.get("storageIP", ""),
-                },
-            },
-        }
-        cls._setup_cloudstack_resources(config, cls._account_spec)
-        cls._discover_vm_deploy_resources()
-        cls.is_aff = cls.ontap.is_all_flash()
-        logger.info(
-            "ONTAP QoS platform for %s is %s",
-            cls.PROTOCOL, "AFF" if cls.is_aff else "FAS",
-        )
-        cls.pool = cls._create_qos_pool()
 
     @classmethod
     def _create_qos_pool(cls, capacityiops=None, name=None):
@@ -167,29 +98,6 @@ class OntapQosOfferingsBase(OntapTestBase):
                 return pool
             time.sleep(5)
         raise RuntimeError("storage pool %s did not reach Up" % cmd.name)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._destroy_vm_if_present()
-        for volume in cls._all_tracked_volumes():
-            cls._cleanup_tracked_volume(volume)
-        cls.volume = None
-        cls.volume2 = None
-        cls.extra_volumes = []
-        # Unmount NFS before the base class deletes the FlexVol. A stale
-        # mount makes KVMHAMonitor reboot the host.
-        if cls.PROTOCOL == "NFS3":
-            for pool in (getattr(cls, "pool2", None), getattr(cls, "pool", None)):
-                if pool is None:
-                    continue
-                try:
-                    cls._cleanup_kvm_storage_pool_mounts(pool.id)
-                except Exception as exc:
-                    logger.warning(
-                        "tearDownClass: could not unmount pool %s: %s",
-                        getattr(pool, "id", None), exc,
-                    )
-        super(OntapQosOfferingsBase, cls).tearDownClass()
 
     def tearDown(self):
         cls = self.__class__
