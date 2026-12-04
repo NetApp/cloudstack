@@ -506,9 +506,6 @@ public class OntapVMSnapshotStrategy extends StorageVMSnapshotStrategy {
             throw new CloudRuntimeException(e.getMessage());
         }
 
-        // The snapshot is now Expunging, which CloudStack treats as an active task and uses to refuse
-        // further snapshots on the VM. If the delete fails it must leave that state (-> Error, retryable).
-        boolean result = false;
         try {
             List<VolumeObjectTO> volumeTOs = vmSnapshotHelper.getVolumeTOList(userVm.getId());
             String vmInstanceName = userVm.getInstanceName();
@@ -533,7 +530,6 @@ public class OntapVMSnapshotStrategy extends StorageVMSnapshotStrategy {
             }
 
             processAnswer(vmSnapshotVO, userVm, new DeleteVMSnapshotAnswer(deleteSnapshotCommand, volumeTOs), null);
-            result = true;
             long fullChainSize = 0;
             for (VolumeObjectTO volumeTo : volumeTOs) {
                 publishUsageEvent(EventTypes.EVENT_VM_SNAPSHOT_DELETE, vmSnapshot, userVm, volumeTo);
@@ -546,14 +542,6 @@ public class OntapVMSnapshotStrategy extends StorageVMSnapshotStrategy {
                     vmSnapshot.getName(), userVm.getInstanceName(), err.getMessage());
             logger.error(errMsg, err);
             throw new CloudRuntimeException(errMsg, err);
-        } finally {
-            if (!result) {
-                try {
-                    vmSnapshotHelper.vmSnapshotStateTransitTo(vmSnapshotVO, VMSnapshot.Event.OperationFailed);
-                } catch (NoTransitionException e1) {
-                    logger.error("deleteVMSnapshot: Cannot set VM Snapshot state to OperationFailed: {}", e1.getMessage());
-                }
-            }
         }
     }
 
