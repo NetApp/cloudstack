@@ -164,6 +164,8 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = iscsi_cfg.get("storagePoolTags", "ontap-iscsi")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
@@ -396,6 +398,9 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
         # names them cs_<hostUuid>_<svm> (OntapStorageUtils.getIgroupName);
         # use the same name so this check can actually fail.
         for host in self.cluster_hosts:
+            iqn = self.host_iqn(host)
+            if not iqn or not iqn.startswith("iqn."):
+                continue
             igroup_name = self._igroup_name(host.id)
             igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
             self.assertIsNone(

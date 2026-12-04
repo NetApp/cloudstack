@@ -33,9 +33,12 @@ import os
 import random
 import re
 import requests
+import shlex
+import socket
 import sys
 import time
 import urllib3
+import uuid
 from unittest import SkipTest
 from urllib.parse import quote, urlparse
 
@@ -46,6 +49,7 @@ from marvin.cloudstackAPI import (
     deleteNetwork as deleteNetworkAPI,
     deleteStoragePool as deleteStoragePoolAPI,
     deleteVolume as deleteVolumeAPI,
+    deployVirtualMachine as deployVirtualMachineAPI,
     destroyVirtualMachine as destroyVirtualMachineAPI,
     destroyVolume as destroyVolumeAPI,
     detachVolume as detachVolumeAPI,
@@ -53,10 +57,12 @@ from marvin.cloudstackAPI import (
     listDiskOfferings as listDiskOfferingsAPI,
     listNetworkOfferings as listNetworkOfferingsAPI,
     listNetworks as listNetworksAPI,
+    listRouters as listRoutersAPI,
     listServiceOfferings as listServiceOfferingsAPI,
     listTemplates as listTemplatesAPI,
     listVirtualMachines as listVirtualMachinesAPI,
     listVolumes as listVolumesAPI,
+    startVirtualMachine as startVirtualMachineAPI,
     stopVirtualMachine as stopVirtualMachineAPI,
     resizeVolume as resizeVolumeAPI,
     updateStoragePool as updateStoragePoolAPI,
@@ -130,6 +136,75 @@ def get_datacenter_config(testclient, test_cls):
     return cfg
 
 
+def is_configured(value):
+    """Return whether a config value is non-empty and not a placeholder."""
+    return value is not None and str(value).strip() != "" and not (
+        str(value).startswith("<<") and str(value).endswith(">>")
+    )
+
+
+def normalize_template_name(name):
+    """Normalize common KVM template name variants for comparison."""
+    if not name:
+        return ""
+    normalized = " ".join(name.lower().strip().split())
+    return normalized.replace("(64 bit)", "(64-bit)").replace(
+        "(64bit)", "(64-bit)"
+    )
+
+
+def list_kvm_templates(api_client, zone_id):
+    """Return every KVM template visible in a zone."""
+    cmd = listTemplatesAPI.listTemplatesCmd()
+    cmd.templatefilter = "all"
+    cmd.listall = True
+    cmd.zoneid = zone_id
+    return [
+        template for template in (api_client.listTemplates(cmd) or [])
+        if str(getattr(template, "hypervisor", "")).lower() == "kvm"
+    ]
+
+
+def find_kvm_template(api_client, zone_id, template_name):
+    """Find a KVM template by normalized name."""
+    target = normalize_template_name(template_name)
+    for template in list_kvm_templates(api_client, zone_id):
+        if normalize_template_name(template.name) == target:
+            return template
+    return None
+
+
+def host_aliases(url):
+    """Return the DNS name and resolved IP represented by a host URL."""
+    hostname = urlparse(url).hostname or url
+    aliases = {hostname}
+    try:
+        aliases.add(socket.gethostbyname(hostname))
+    except (socket.error, UnicodeError):
+        pass
+    return {alias for alias in aliases if alias}
+
+
+def map_hosts_by_address(hosts):
+    """Index CloudStack hosts by both reported IP address and name."""
+    addresses = {}
+    for host in hosts or []:
+        for attribute in ("ipaddress", "name"):
+            value = getattr(host, attribute, None)
+            if value:
+                addresses[value] = host
+    return addresses
+
+
+def get_ready_hosts(hosts):
+    """Return hosts that are Up and enabled for resource allocation."""
+    return [
+        host for host in (hosts or [])
+        if str(getattr(host, "state", "")).lower() == "up"
+        and str(getattr(host, "resourcestate", "Enabled")).lower() == "enabled"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Pool detail helper
 # ---------------------------------------------------------------------------
@@ -175,8 +250,20 @@ class OntapRestClient:
 
     def _get(self, path, params=None):
         url = self._base + path
-        resp = requests.get(url, auth=self._auth, params=params,
-                            verify=False, timeout=30)
+        for attempt in range(1, 4):
+            try:
+                resp = requests.get(url, auth=self._auth, params=params,
+                                    verify=False, timeout=30)
+                break
+            except (requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout):
+                if attempt == 3:
+                    raise
+                logger.warning(
+                    "Transient ONTAP REST GET failure for %s; retrying "
+                    "(attempt %d of 3)", path, attempt + 1,
+                )
+                time.sleep(attempt)
         resp.raise_for_status()
         return resp.json()
 
@@ -435,6 +522,11 @@ class OntapRestClient:
         self._delete(
             "/protocols/san/lun-maps/%s/%s" % (lun_uuid, igroup_uuid)
         )
+
+    def check_connection(self):
+        """Return basic cluster data when the ONTAP REST endpoint is ready."""
+        return self._get("/cluster", params={"fields": "name,uuid"})
+
     def delete_volume(self, name):
         """Delete the ONTAP FlexVol with the given name. No-op if not found."""
         data = self._get("/storage/volumes", params={"name": name})
@@ -454,6 +546,115 @@ class OntapRestClient:
         policy_id = records[0].get("id")
         if policy_id:
             self._delete("/protocols/nfs/export-policies/%s" % policy_id)
+
+    # -- SVM-scoped helpers used by helpers/residue_cleanup.py -------------
+    # They always pass svm.name, so an object with the same name in another
+    # SVM on a shared filer can never be matched.
+
+    def list_volumes(self, svm_name, name_glob):
+        """[{"name", "create_time"}] of the FlexVols of one SVM matching a glob."""
+        data = self._get("/storage/volumes",
+                         params={"svm.name": svm_name, "name": name_glob,
+                                 "fields": "name,create_time",
+                                 "max_records": 1000})
+        return [{"name": r.get("name"), "create_time": r.get("create_time")}
+                for r in data.get("records", []) if r.get("name")]
+
+    def list_lun_paths_in_volume(self, svm_name, volume_name):
+        """Full paths of the LUNs inside one FlexVol of one SVM."""
+        return [lun.get("name") for lun in
+                self.list_luns_in_volume(svm_name, volume_name)
+                if lun.get("name")]
+
+    def delete_flexvol_in_svm(self, svm_name, name):
+        """Unmount, offline and delete one FlexVol of one SVM. No-op if gone."""
+        data = self._get("/storage/volumes",
+                         params={"svm.name": svm_name, "name": name,
+                                 "fields": "uuid,state,nas.path"})
+        records = data.get("records", [])
+        if not records:
+            return
+        volume = records[0]
+        uuid = volume.get("uuid")
+        if not uuid:
+            raise RuntimeError("FlexVol '%s' has no UUID" % name)
+        if (volume.get("nas") or {}).get("path"):
+            self._wait_for_job(self._patch(
+                "/storage/volumes/%s" % uuid,
+                params={"return_timeout": 15},
+                json_body={"nas": {"path": ""}},
+            ))
+        if (volume.get("state") or "").lower() != "offline":
+            self._wait_for_job(self._patch(
+                "/storage/volumes/%s" % uuid,
+                params={"return_timeout": 15},
+                json_body={"state": "offline"},
+            ))
+        self._wait_for_job(self._delete(
+            "/storage/volumes/%s" % uuid, params={"return_timeout": 15},
+        ))
+
+    def list_export_policy_names(self, svm_name, name_glob):
+        """Names of the NFS export policies of one SVM that match a glob."""
+        data = self._get("/protocols/nfs/export-policies",
+                         params={"svm.name": svm_name, "name": name_glob,
+                                 "max_records": 1000})
+        return [r.get("name") for r in data.get("records", [])
+                if r.get("name")]
+
+    def export_policy_clients(self, svm_name, name):
+        """Client matches in the rules of one export policy, or None if absent."""
+        data = self._get("/protocols/nfs/export-policies",
+                         params={"svm.name": svm_name, "name": name})
+        records = data.get("records", [])
+        if not records or records[0].get("id") is None:
+            return None
+        rules = self._get(
+            "/protocols/nfs/export-policies/%s/rules" % records[0]["id"],
+            params={"fields": "clients.match", "max_records": 1000},
+        )
+        clients = set()
+        for rule in rules.get("records", []):
+            for client in rule.get("clients") or []:
+                if client.get("match"):
+                    clients.add(str(client["match"]))
+        return clients
+
+    def delete_export_policy_in_svm(self, svm_name, name):
+        """Delete one NFS export policy of one SVM. No-op if gone."""
+        data = self._get("/protocols/nfs/export-policies",
+                         params={"svm.name": svm_name, "name": name})
+        records = data.get("records", [])
+        if records and records[0].get("id") is not None:
+            self._delete("/protocols/nfs/export-policies/%s"
+                         % records[0]["id"])
+
+    def list_igroup_names(self, svm_name):
+        """Names of the igroups of one SVM."""
+        data = self._get("/protocols/san/igroups",
+                         params={"svm.name": svm_name, "fields": "name",
+                                 "max_records": 1000})
+        return [r.get("name") for r in data.get("records", [])
+                if r.get("name")]
+
+    def igroup_lun_map_count(self, svm_name, igroup_name):
+        """How many LUN maps one igroup of one SVM has."""
+        data = self._get("/protocols/san/lun-maps",
+                         params={"svm.name": svm_name,
+                                 "igroup.name": igroup_name,
+                                 "fields": "lun.name", "max_records": 1000})
+        return len(data.get("records", []))
+
+    def lun_wwids(self, svm_name):
+        """WWIDs ("600a0980...") of every LUN in one SVM."""
+        data = self._get("/storage/luns",
+                         params={"svm.name": svm_name,
+                                 "fields": "serial_number",
+                                 "max_records": 5000})
+        return {
+            "600a0980%s" % str(r["serial_number"]).encode("utf-8").hex()
+            for r in data.get("records", []) if r.get("serial_number")
+        }
 
     def get_volume(self, name):
         """Return the ONTAP FlexVol record for the given name, or None."""
@@ -537,7 +738,7 @@ class OntapRestClient:
         """Return the ONTAP LUN record for the given full path, or None."""
         data = self._get("/storage/luns",
                          params={"svm.name": svm_name, "name": lun_path,
-                                 "fields": "name,uuid,enabled,status,space.size,serial_number"})
+                                 "fields": "name,uuid,serial_number,qos_policy,enabled,status,space.size"})
         records = data.get("records", [])
         return records[0] if records else None
 
@@ -600,6 +801,60 @@ class OntapRestClient:
             return []
         return [r.get("name", "") for r in resp.get("records", [])
                 if r.get("name") not in (".", "..")]
+
+    def get_nfs_file(self, vol_name, file_name):
+        """Return one file record, including its QoS policy, or None.
+
+        Listing the FlexVol root returns no children on this ONTAP, so a
+        name match there looks like a missing policy. Reading the file
+        path returns one record whose path is the file name.
+        """
+        vol = self.get_volume(vol_name)
+        if not vol or not vol.get("uuid"):
+            return None
+        encoded = quote(str(file_name), safe="")
+        try:
+            resp = self._get(
+                "/storage/volumes/%s/files/%s" % (vol["uuid"], encoded),
+                params={
+                    "fields": "name,path,qos_policy",
+                    "return_metadata": "true",
+                },
+            )
+        except Exception:
+            resp = None
+        record = self._nfs_file_record(resp, file_name)
+        if record is not None:
+            return record
+        try:
+            resp = self._get(
+                "/storage/volumes/%s/files" % vol["uuid"],
+                params={
+                    "path": "/",
+                    "name": str(file_name),
+                    "fields": "name,path,qos_policy",
+                    "max_records": "20",
+                },
+            )
+        except Exception:
+            return None
+        return self._nfs_file_record(resp, file_name)
+
+    def _nfs_file_record(self, resp, file_name):
+        if not isinstance(resp, dict):
+            return None
+        records = resp.get("records")
+        if records is None and (
+            resp.get("path") or resp.get("name") or resp.get("qos_policy")
+        ):
+            records = [resp]
+        wanted = str(file_name)
+        for record in records or []:
+            if record.get("name") == wanted or record.get("path") == wanted:
+                return record
+        if records and len(records) == 1:
+            return records[0]
+        return None
 
     def _unmap_lun(self, svm_name, lun_uuid):
         """Best-effort removal of all lun-maps for a LUN UUID."""
@@ -851,6 +1106,128 @@ def run_invalid_capacitybytes_rejections(test, create_pool, cleanup_pool, log):
 
 
 # ---------------------------------------------------------------------------
+# Unique iSCSI initiator names
+# ---------------------------------------------------------------------------
+
+_IQN_READ_CMD = (
+    "awk -F= '/^InitiatorName=/{print $2}' "
+    "/etc/iscsi/initiatorname.iscsi 2>/dev/null"
+)
+_IQN_IN_USE_CMD = (
+    "for d in $(virsh list --name 2>/dev/null); do "
+    "virsh dumpxml \"$d\" 2>/dev/null "
+    "| grep -Eq 'iscsi|/dev/disk/by-(path|id)' && echo ISCSI_IN_USE; "
+    "done; true"
+)
+
+
+def ensure_unique_iscsi_initiators(hosts, run, wait_host_up=None,
+                                   ontap=None, svm_name=None,
+                                   igroup_name=None):
+    """Give every KVM host its own iSCSI initiator name.
+
+    Hosts cloned from one image share /etc/iscsi/initiatorname.iscsi.
+    ONTAP then drops one host's iSCSI session whenever the other logs in,
+    LUNs stop appearing on the hosts, and mapping a LUN fails with
+    "LUN already mapped to initiator(s) in this group", because the same
+    initiator sits in two igroups.
+
+    The first host of every duplicate group (ordered by IP) keeps its name.
+    The others get a new one:
+      1. refuse to continue if a running VM uses iSCSI disks on that host,
+      2. log out of the sessions, write the new name, restart iscsid,
+      3. delete the host's old igroup on ONTAP when it has no LUN maps,
+      4. restart the CloudStack agent so it reports the new name.
+    A host that is not a duplicate is not touched.
+
+    hosts         objects with .id, .name and .ipaddress
+    run           run(host, command) -> output text; raises on SSH failure
+    wait_host_up  optional wait_host_up(host), called after the agent restart
+    ontap         OntapRestClient, with svm_name and igroup_name(host_id),
+                  used to remove the stale igroup
+    Returns a list of (host, old_iqn, new_iqn) for the hosts that changed.
+    """
+
+    def read_iqn(host):
+        for line in str(run(host, _IQN_READ_CMD) or "").splitlines():
+            line = line.strip()
+            if line.startswith("iqn."):
+                return line
+        return None
+
+    by_iqn = {}
+    for host in sorted(hosts, key=lambda h: str(getattr(h, "ipaddress", ""))):
+        iqn = read_iqn(host)
+        if iqn:
+            by_iqn.setdefault(iqn, []).append(host)
+
+    changed = []
+    for old_iqn, group in by_iqn.items():
+        if len(group) < 2:
+            continue
+        logger.warning(
+            "Hosts %s share iSCSI initiator name %s. Giving all but the "
+            "first a new name.",
+            [getattr(h, "name", h) for h in group], old_iqn,
+        )
+        for host in group[1:]:
+            name = getattr(host, "name", getattr(host, "id", host))
+            if "ISCSI_IN_USE" in str(run(host, _IQN_IN_USE_CMD) or ""):
+                raise RuntimeError(
+                    "Host %s shares iSCSI initiator name %s with another "
+                    "host and has a running VM on iSCSI disks, so its name "
+                    "cannot be changed now. Stop those VMs and run the "
+                    "suite again." % (name, old_iqn)
+                )
+            prefix = old_iqn.split(":", 1)[0]
+            new_iqn = None
+            for line in str(run(
+                    host, "iscsi-iname -p %s 2>/dev/null" % shlex.quote(prefix)
+            ) or "").splitlines():
+                if line.strip().startswith("iqn."):
+                    new_iqn = line.strip()
+                    break
+            if not new_iqn or new_iqn == old_iqn:
+                new_iqn = "%s:01:%s" % (prefix, uuid.uuid4().hex[:11])
+            out = run(
+                host,
+                "iscsiadm -m node -u >/dev/null 2>&1; "
+                "printf 'InitiatorName=%%s\\n' %s "
+                "> /etc/iscsi/initiatorname.iscsi "
+                "&& systemctl restart iscsid && echo IQN_APPLIED"
+                % shlex.quote(new_iqn),
+            )
+            if "IQN_APPLIED" not in str(out or "") or read_iqn(host) != new_iqn:
+                raise RuntimeError(
+                    "Could not set iSCSI initiator name %s on host %s"
+                    % (new_iqn, name)
+                )
+            logger.info("Host %s: iSCSI initiator name %s -> %s",
+                        name, old_iqn, new_iqn)
+            if ontap is not None and svm_name and igroup_name:
+                stale = igroup_name(host.id)
+                try:
+                    igroup = ontap.get_igroup(svm_name, stale)
+                    initiators = [
+                        i.get("name") for i in (igroup or {}).get(
+                            "initiators", []) or []
+                    ]
+                    if igroup and old_iqn in initiators:
+                        ontap.delete_igroup(svm_name, stale)
+                        logger.info("Deleted stale igroup %s", stale)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not delete stale igroup %s (it may still "
+                        "hold LUN maps): %s", stale, exc,
+                    )
+            run(host, "systemctl restart cloudstack-agent")
+            if wait_host_up is not None:
+                wait_host_up(host)
+            changed.append((host, old_iqn, new_iqn))
+    return changed
+
+
+# ---------------------------------------------------------------------------
 # Base test class
 # ---------------------------------------------------------------------------
 
@@ -906,6 +1283,17 @@ class OntapTestBase(cloudstackTestCase):
 
     # VM states from which the VM will never reach any other target state.
     _VM_TERMINAL_STATES = ("error", "destroyed", "expunging")
+
+    # The guest network's virtual router is created by the first VM deploy
+    # and can be briefly unreachable afterwards, which makes a VM start fail
+    # with "Unable to apply dhcp entry on router". Every wait and retry below
+    # is bounded so a genuine failure is reported, never waited out forever.
+    ROUTER_HEALTHY_TIMEOUT = 180   # seconds, per wait
+    ROUTER_POLL_INTERVAL = 10      # seconds
+    VM_START_ATTEMPTS = 3          # total tries, including the first
+    VM_START_RETRY_DELAY = 15      # seconds between tries
+    # Set once a router wait times out; see _wait_for_routers_healthy().
+    _router_wait_exhausted = False
 
     # ---- zone guard ----------------------------------------------------
 
@@ -1827,11 +2215,7 @@ class OntapTestBase(cloudstackTestCase):
         """Return (igroup name, initiator IQN) for iSCSI cluster hosts."""
         specs = []
         for host in cls.cluster_hosts or []:
-            iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
-                or cls.host_iqn(host)
-            )
+            iqn = cls.host_iqn(host)
             host_uuid = getattr(host, "id", None)
             if not iqn or not iqn.startswith("iqn.") or not host_uuid:
                 continue
@@ -2002,6 +2386,118 @@ class OntapTestBase(cloudstackTestCase):
             if not details and "netapp" in provider and "ontap" in provider:
                 others.append(pool)
         return others
+
+    # ---- virtual router readiness and VM operations --------------------
+
+    def _unhealthy_routers(self):
+        """Describe the test account's routers that are not ready.
+
+        A router is not ready when it is not Running or reports failed health
+        checks. Returns [] when every router is ready, or when none exists
+        yet (the first VM deploy creates it).
+        """
+        cmd = listRoutersAPI.listRoutersCmd()
+        cmd.listall = True
+        if self.zone is not None:
+            cmd.zoneid = self.zone.id
+        if self.account is not None:
+            cmd.account = self.account.name
+            cmd.domainid = self.account.domainid
+        unready = []
+        for router in self.apiClient.listRouters(cmd) or []:
+            state = getattr(router, "state", "") or ""
+            failed = bool(getattr(router, "healthchecksfailed", False))
+            if state.lower() != "running" or failed:
+                unready.append(
+                    "%s (state=%s, healthchecksfailed=%s)"
+                    % (getattr(router, "name", "router"), state, failed))
+        return unready
+
+    def _wait_for_routers_healthy(self, timeout=None):
+        """Wait, for a bounded time, until the guest router is ready.
+
+        Returns True when ready (or when readiness cannot be determined) and
+        False when it is still not ready after the timeout. It never raises:
+        a router that stays flagged is reported in the log, and the VM
+        operation that follows then decides the test. After one timeout the
+        class stops waiting, so a router with a permanent health warning
+        costs one wait, not one per VM operation.
+        """
+        timeout = self.ROUTER_HEALTHY_TIMEOUT if timeout is None else timeout
+        if self.__class__._router_wait_exhausted:
+            timeout = 0
+        deadline = time.time() + timeout
+        while True:
+            try:
+                unready = self._unhealthy_routers()
+            except Exception as error:
+                log_progress(
+                    logger, "warning",
+                    "Cannot read router health, continuing: %s", error)
+                return True
+            if not unready:
+                return True
+            if time.time() >= deadline:
+                break
+            log_progress(
+                logger, "info", "Waiting for router to be ready: %s",
+                "; ".join(unready))
+            time.sleep(self.ROUTER_POLL_INTERVAL)
+        if timeout:
+            self.__class__._router_wait_exhausted = True
+        log_progress(
+            logger, "warning",
+            "Router still not ready after %ss: %s", timeout,
+            "; ".join(unready))
+        return False
+
+    def _deploy_vm(self, cmd):
+        """Deploy a VM once the router is ready, and let a new one settle."""
+        self._wait_for_routers_healthy()
+        vm = self.apiClient.deployVirtualMachine(cmd)
+        # The first deploy creates the guest network's router.
+        self._wait_for_routers_healthy()
+        return vm
+
+    def _start_vm(self, vm_id):
+        """Start a stopped VM, retrying a bounded number of times.
+
+        A start can fail only because the router was briefly unreachable
+        ("Unable to apply dhcp entry on router"); CloudStack then rolls the
+        VM back to Stopped. That, and only that, is retried. A VM in any
+        other state, or the last attempt failing, raises with every attempt's
+        error so the cause is not hidden. Returns once the VM is Running; a
+        VM that is already Running is left alone.
+        """
+        vms = self.apiClient.listVirtualMachines(_list_vms_cmd(vm_id)) or []
+        if vms and (vms[0].state or "").lower() == "running":
+            return
+        cmd = startVirtualMachineAPI.startVirtualMachineCmd()
+        cmd.id = vm_id
+        attempts = self.VM_START_ATTEMPTS
+        errors = []
+        for attempt in range(1, attempts + 1):
+            self._wait_for_routers_healthy()
+            try:
+                self.apiClient.startVirtualMachine(cmd)
+                self._poll_vm_state(vm_id, "Running", timeout=900)
+                return
+            except Exception as error:
+                errors.append("attempt %d/%d: %s" % (attempt, attempts, error))
+                vms = self.apiClient.listVirtualMachines(
+                    _list_vms_cmd(vm_id)) or []
+                state = (vms[0].state if vms else "") or ""
+                if attempt == attempts or state.lower() != "stopped":
+                    raise Exception(
+                        "startVirtualMachine failed after %d attempt(s), "
+                        "VM state '%s':\n%s"
+                        % (attempt, state, "\n".join(errors))) from error
+                log_progress(
+                    logger, "warning",
+                    "startVirtualMachine attempt %d/%d failed, retrying in "
+                    "%ss: %s", attempt, attempts, self.VM_START_RETRY_DELAY,
+                    error)
+                time.sleep(self.VM_START_RETRY_DELAY)
 
     def _poll_vm_state(self, vm_id, target_state, timeout=300, interval=10):
         """
@@ -2297,10 +2793,7 @@ class OntapTestBase(cloudstackTestCase):
         self.assertIsNotNone(
             vol, "CloudStack volume %s is not listed in listVolumes" % vol_id
         )
-        pool_id = (
-            getattr(vol, "storageid", None)
-            or getattr(vol, "poolid", None)
-        )
+        pool_id = getattr(vol, "storageid", None)
         return {
             "id": getattr(vol, "id", None),
             "state": getattr(vol, "state", None),

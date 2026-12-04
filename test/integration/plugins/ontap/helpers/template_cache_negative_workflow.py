@@ -331,8 +331,14 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
         return self._poll_vm_state(vm.id, "Running")
 
     def _deploy_vm_expect_failure(self, name_suffix, service_offering_id,
-                                  timeout=300):
-        """Assert deploy does not reach Running (API error or Error state)."""
+                                  timeout=300, allow_recovery=False):
+        """
+        Assert deploy does not reach Running (API error or Error state).
+
+        With allow_recovery, reaching Running is not a failure; the method
+        returns True so the caller can verify the recovered state.
+        Returns False when the deploy failed as expected.
+        """
         vm = None
         try:
             cmd = deployVirtualMachineAPI.deployVirtualMachineCmd()
@@ -353,7 +359,7 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
                 "deployVirtualMachine failed as expected for %s: %s"
                 % (name_suffix, ex)
             )
-            return
+            return False
 
         self.assertIsNotNone(vm, "deploy returned None without raising")
         reached_running = False
@@ -370,11 +376,12 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
                 self._destroy_vm_static(vm.id)
             except Exception:
                 pass
-        if reached_running:
+        if reached_running and not allow_recovery:
             self.fail(
                 "Deploy %s unexpectedly reached Running (boundary should fail)"
                 % name_suffix
             )
+        return reached_running
 
     def _force_delete_pool(self, pool):
         if pool is None:
@@ -566,8 +573,11 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
         """
         Seed cache, destroy VM, delete ONTAP cache out-of-band, redeploy.
 
-        CloudStack still has Ready spool_ref but backend object is gone —
-        second deploy must fail (clone / missing cache path).
+        CloudStack still has Ready spool_ref but backend object is gone, so
+        the first clone from the cache fails. CloudStack then resets the
+        template's pool entry (VolumeServiceImpl) and re-seeds the cache, so
+        the redeploy either fails or recovers. A recovered deploy must leave a
+        Ready spool_ref and a cache object on ONTAP again.
         """
         self._ensure_guest_network_router_running()
         pool = None
@@ -662,7 +672,19 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
                 expect_local_path=(self.PROTOCOL.upper() == "ISCSI"),
             )
 
-            self._deploy_vm_expect_failure("stale-cache", so.id, timeout=300)
+            recovered = self._deploy_vm_expect_failure(
+                "stale-cache", so.id, timeout=300, allow_recovery=True
+            )
+            if recovered:
+                reseeded = tcu.get_template_spool_ref(
+                    self.dbConnection, pool_db_id,
+                    self.__class__.template_db_id,
+                )
+                tcu.assert_spool_ref_ready(
+                    self, reseeded,
+                    expect_local_path=(self.PROTOCOL.upper() == "ISCSI"),
+                )
+                self._assert_cache_on_ontap(pool, reseeded)
         finally:
             if vm1 is not None:
                 try:

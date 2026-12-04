@@ -110,7 +110,6 @@ from marvin.cloudstackAPI import (
     listNetworks as listNetworksAPI,
     listVirtualMachines as listVirtualMachinesAPI,
     listVolumes as listVolumesAPI,
-    startVirtualMachine as startVirtualMachineAPI,
     stopVirtualMachine as stopVirtualMachineAPI,
     updateStoragePool as updateStoragePoolAPI,
 )
@@ -130,6 +129,31 @@ from helpers.template_cache_base import (
 logger = logging.getLogger("TestOntapVMVolumeAttach")
 
 TAG = "vm_volume_workflow"
+
+
+def _delete_vm_snapshot_with_retry(api_client, snap_id, attempts=6, pause=30):
+    """Delete a VM snapshot, retrying while ONTAP still holds the FlexVol snapshot.
+
+    Right after a revert ONTAP can report the snapshot as "not expired or is
+    locked" for a short while, so the delete is retried before it is failed.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return VmSnapshot.deleteVMSnapshot(api_client, snap_id)
+        except Exception as exc:
+            text = str(exc).lower()
+            retryable = any(token in text for token in (
+                "failed to delete instance snapshot",
+                "not expired",
+                "locked",
+                "other active",
+                "try again",
+            ))
+            if not retryable or attempt == attempts:
+                raise
+            logger.warning("VM snapshot delete rejected, retry %d/%d: %s",
+                           attempt, attempts, exc)
+            time.sleep(pause)
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +474,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
                 VmSnapshot.deleteVMSnapshot(self.apiClient, snap_id)
             except Exception as exc:
                 logger.warning("tearDown: VM snapshot %s: %s" % (snap_id, exc))
+        self._delete_failed_vm_snapshots()
         for snap_id in self._volume_snapshot_ids:
             try:
                 Snapshot({"id": snap_id}).delete(self.apiClient)
@@ -552,7 +577,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
 
     def _delete_vm_snapshot_while_running(self, vm, snap, ontap_names, token):
         """Delete a VM snapshot while that VM is still running."""
-        VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
+        _delete_vm_snapshot_with_retry(self.apiClient, snap.id)
         if snap.id in self._vm_snapshot_ids:
             self._vm_snapshot_ids.remove(snap.id)
         names = set(ontap_names)
@@ -629,14 +654,6 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         cmd.forced = True
         self.apiClient.stopVirtualMachine(cmd)
         self._poll_vm_state(vm_id, "Stopped", timeout=600)
-
-    def _start_vm(self, vm_id):
-        if (self._vm_state(vm_id) or "").lower() == "running":
-            return
-        cmd = startVirtualMachineAPI.startVirtualMachineCmd()
-        cmd.id = vm_id
-        self.apiClient.startVirtualMachine(cmd)
-        self._poll_vm_state(vm_id, "Running", timeout=900)
 
     def _root_volume(self, vm_id):
         cmd = listVolumesAPI.listVolumesCmd()
@@ -733,6 +750,30 @@ class TestOntapVMVolumeAttach(OntapTestBase):
 
     def _vm_snapshots_of(self, vm_id):
         return VmSnapshot.list(self.apiClient, virtualmachineid=vm_id, listall=True) or []
+
+    def _delete_failed_vm_snapshots(self):
+        """Delete VM snapshots left in Error by a rejected create.
+
+        A rejected createVMSnapshot (ONTAP refusing while a revert's clones
+        exist) leaves its record behind with no id the test ever saw. Any
+        Instance Snapshot, even in Error, blocks detach, resize and destroy.
+        """
+        for vm in (self.__class__.vm, self.__class__.vm2):
+            if vm is None:
+                continue
+            try:
+                stale = [s for s in self._vm_snapshots_of(vm.id)
+                         if (getattr(s, "state", "") or "").lower() == "error"]
+            except Exception as exc:
+                logger.warning("tearDown: could not list VM snapshots of %s: %s"
+                               % (vm.id, exc))
+                continue
+            for snap in stale:
+                try:
+                    VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
+                except Exception as exc:
+                    logger.warning("tearDown: failed VM snapshot %s: %s"
+                                   % (snap.id, exc))
 
     def _volume_snapshot_listed(self, snap_id):
         listed = Snapshot.list(self.apiClient, id=snap_id, listall=True) or []
@@ -872,7 +913,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         if self.__class__.network_id:
             cmd.networkids = self.__class__.network_id
 
-        vm = self.apiClient.deployVirtualMachine(cmd)
+        vm = self._deploy_vm(cmd)
         self.assertIsNotNone(vm, "deployVirtualMachine returned None")
         self.__class__.vm = vm
 
@@ -912,7 +953,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         if self.__class__.network_id:
             cmd.networkids = self.__class__.network_id
 
-        vm2 = self.apiClient.deployVirtualMachine(cmd)
+        vm2 = self._deploy_vm(cmd)
         self.assertIsNotNone(vm2, "deployVirtualMachine returned None")
         self.__class__.vm2 = vm2
         self._poll_vm_state(vm2.id, "Running")
@@ -1213,9 +1254,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         vm = self.__class__.vm
         vol = self.__class__.volume
 
-        cmd = startVirtualMachineAPI.startVirtualMachineCmd()
-        cmd.id = vm.id
-        self.apiClient.startVirtualMachine(cmd)
+        self._start_vm(vm.id)
 
         result = self._poll_vm_state(vm.id, "Running", timeout=300)
         self.assertEqual(
@@ -1967,7 +2006,7 @@ def _is_rejected(exc):
     ))
 
 
-def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=3, pause=15):
+def _snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=6, pause=30):
     """Run a snapshot and a revert together.
 
     A call that is rejected is retried on its own. A call that already

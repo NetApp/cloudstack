@@ -106,8 +106,12 @@ def main(argv):
         print("Unknown protocol filter: %s" % wanted, file=sys.stderr)
         return 2
 
+    # ontap.cfg starts with "#" licence lines, which Marvin accepts but
+    # json.load does not.
     with open(cfg_path, encoding="utf-8") as stream:
-        config = json.load(stream)
+        config = json.loads("".join(
+            line for line in stream if not line.lstrip().startswith("#")
+        ))
 
     ontap = config.get("ontap") or {}
     pool = config.get("storagePool") or {}

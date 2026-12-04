@@ -200,6 +200,8 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = iscsi_cfg.get("storagePoolTags", "ontap-iscsi")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
@@ -445,6 +447,17 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
     # ------------------------------------------------------------------
     # Step 01 - reject create when no aggregate space
     # ------------------------------------------------------------------
+
+    def _assert_igroup_unchanged(self, host, igroup_name, when):
+        """The igroup exists exactly when it did after pool creation."""
+        exists = self.ontap.get_igroup(
+            self.svm_name, igroup_name
+        ) is not None
+        baseline = getattr(self.__class__, "_igroup_baseline", {})
+        self.assertEqual(
+            exists, baseline.get(host.id, False),
+            "ONTAP igroup '%s' existence changed %s" % (igroup_name, when),
+        )
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
     def test_01_reject_create_when_no_aggregate_space(self):

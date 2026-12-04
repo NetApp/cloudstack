@@ -37,7 +37,12 @@ import time
 
 from nose.plugins.attrib import attr
 
-from ontap_test_base import enable_live_logging, log_progress
+from ontap_test_base import (
+    enable_live_logging,
+    ensure_unique_iscsi_initiators,
+    log_progress,
+)
+from marvin.sshClient import SshClient
 
 from marvin.cloudstackAPI import (
     addCluster as addClusterAPI,
@@ -134,6 +139,49 @@ def _cluster_has_up_host(api_client, zone_id, cluster_id):
     cmd.type = "Routing"
     hosts = api_client.listHosts(cmd) or []
     return any(h.state == "Up" for h in hosts)
+
+
+def _ensure_unique_host_iqns(api_client, zone_id, cluster_id, hosts_cfg):
+    """Make the iSCSI initiator name of every cluster host unique.
+
+    Hosts cloned from one image share one name, which breaks iSCSI on ONTAP.
+    SSH credentials come from the host entries of ontap.cfg.
+    """
+    creds = {}
+    for hcfg in hosts_cfg:
+        ip = re.sub(r"^\w+://", "", str(hcfg.get("url", ""))).split("/")[0]
+        creds[ip] = (hcfg.get("username", "root"), hcfg.get("password", ""))
+
+    cmd = listHostsAPI.listHostsCmd()
+    cmd.zoneid = zone_id
+    cmd.clusterid = cluster_id
+    cmd.type = "Routing"
+    hosts = [
+        h for h in (api_client.listHosts(cmd) or [])
+        if getattr(h, "ipaddress", None) in creds
+    ]
+    if len(hosts) < 2:
+        return
+
+    def run(host, command):
+        user, password = creds[host.ipaddress]
+        ssh = SshClient(host.ipaddress, 22, user, password,
+                        retries=3, delay=3, timeout=30.0)
+        return "\n".join(str(line) for line in (ssh.execute(command) or []))
+
+    def wait_host_up(host):
+        if not _wait_for_hosts_up(api_client, zone_id, cluster_id, timeout=300):
+            raise RuntimeError(
+                "Host %s did not return to Up after its agent restart"
+                % host.name
+            )
+
+    changed = ensure_unique_iscsi_initiators(
+        hosts, run, wait_host_up=wait_host_up
+    )
+    for host, old_iqn, new_iqn in changed:
+        logger.info("Host %s: iSCSI initiator name %s -> %s",
+                    host.name, old_iqn, new_iqn)
 
 
 def _wait_for_system_vms(api_client, zone_id, timeout=3600, interval=60):
@@ -618,6 +666,11 @@ class TestAdvancedZoneSetup(cloudstackTestCase):
             self.skipTest("No host config found in ontap.cfg — skipping.")
 
         if _cluster_has_up_host(self.apiClient, zone_id, cluster_id):
+            # The hosts exist already. Still make sure no two of them share
+            # one iSCSI initiator name before skipping the add.
+            _ensure_unique_host_iqns(
+                self.apiClient, zone_id, cluster_id, hosts_cfg
+            )
             self.skipTest("Cluster already has at least one Up routing host.")
 
         for hcfg in hosts_cfg:
@@ -650,6 +703,9 @@ class TestAdvancedZoneSetup(cloudstackTestCase):
             self.skipTest(
                 "Host(s) were added but did not reach Up state within 120s."
             )
+        _ensure_unique_host_iqns(
+            self.apiClient, zone_id, cluster_id, hosts_cfg
+        )
 
     # -----------------------------------------------------------------------
     # Step 8 – primary storage
