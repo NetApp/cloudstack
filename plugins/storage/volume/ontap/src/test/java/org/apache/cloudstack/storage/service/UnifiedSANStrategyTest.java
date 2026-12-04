@@ -763,16 +763,17 @@ class UnifiedSANStrategyTest {
             when(sanFeignClient.createLunMap(eq(authHeader), eq(false), any(LunMap.class)))
                     .thenReturn(new OntapResponse<>());
 
-            String result = unifiedSANStrategy.enableLogicalAccess(values);
+            // Execute
+            unifiedSANStrategy.enableLogicalAccess(values);
 
-            assertEquals("", result);
-            assertLunMapRequest("svm1", "/vol/vol1/lun1", "igroup1");
+            // Verify: map is created and no follow-up lookup is made
+            verify(sanFeignClient).createLunMap(eq(authHeader), eq(false), any(LunMap.class));
             verify(sanFeignClient, never()).getLunMapResponse(any(), anyMap());
         }
     }
 
     @Test
-    void testEnableLogicalAccess_AlreadyMapped_ReturnsEmptyString() {
+    void testEnableLogicalAccess_AlreadyMapped_DoesNotThrow() {
         // Setup
         Map<String, String> values = new HashMap<>();
         values.put(OntapStorageConstants.SVM_DOT_NAME, "svm1");
@@ -786,10 +787,8 @@ class UnifiedSANStrategyTest {
             Exception exception = new RuntimeException("LUN already mapped to this group");
             doThrow(exception).when(sanFeignClient).createLunMap(eq(authHeader), eq(false), any(LunMap.class));
 
-            String result = unifiedSANStrategy.enableLogicalAccess(values);
-
-            assertEquals("", result);
-            assertLunMapRequest("svm1", "/vol/vol1/lun1", "igroup1");
+            // Execute / Verify
+            assertDoesNotThrow(() -> unifiedSANStrategy.enableLogicalAccess(values));
             verify(sanFeignClient, never()).getLunMapResponse(any(), anyMap());
         }
     }
@@ -845,11 +844,8 @@ class UnifiedSANStrategyTest {
         values.put(OntapStorageConstants.LUN_DOT_NAME, "/vol/vol1/lun1");
         values.put(OntapStorageConstants.IGROUP_DOT_NAME, "igroup1");
 
-        LunMap lunMap = new LunMap();
-        lunMap.setLogicalUnitNumber(3);
-
         OntapResponse<LunMap> response = new OntapResponse<>();
-        response.setRecords(List.of(lunMap));
+        response.setRecords(List.of(new LunMap()));
 
         try (MockedStatic<OntapStorageUtils> utilityMock = mockStatic(OntapStorageUtils.class)) {
             utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
@@ -857,18 +853,13 @@ class UnifiedSANStrategyTest {
 
             when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap())).thenReturn(response);
 
-            // Execute
-            String result = unifiedSANStrategy.getLogicalAccess(values);
-
-            // Verify
-            assertNotNull(result);
-            assertEquals("3", result);
+            // Execute / Verify
+            assertTrue(unifiedSANStrategy.getLogicalAccess(values));
         }
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void testGetLogicalAccess_NotFound_ReturnsNull() {
+    void testGetLogicalAccess_NotFound_ReturnsFalse() {
         // Setup
         Map<String, String> values = new HashMap<>();
         values.put(OntapStorageConstants.SVM_DOT_NAME, "svm1");
@@ -883,32 +874,20 @@ class UnifiedSANStrategyTest {
                     .thenThrow(new RuntimeException("Not found"))
                     .thenThrow(new RuntimeException("Connection failed"));
 
-            assertNull(unifiedSANStrategy.getLogicalAccess(values));
-            assertNull(unifiedSANStrategy.getLogicalAccess(values));
-
-            ArgumentCaptor<Map<String, Object>> queries = ArgumentCaptor.forClass(Map.class);
-            verify(sanFeignClient, times(2)).getLunMapResponse(eq(authHeader), queries.capture());
-            for (Map<String, Object> query : queries.getAllValues()) {
-                assertEquals("svm1", query.get(OntapStorageConstants.SVM_DOT_NAME));
-                assertEquals("/vol/vol1/lun1", query.get(OntapStorageConstants.LUN_DOT_NAME));
-                assertEquals("igroup1", query.get(OntapStorageConstants.IGROUP_DOT_NAME));
-                assertEquals(OntapStorageConstants.LOGICAL_UNIT_NUMBER, query.get(OntapStorageConstants.FIELDS));
-            }
+            // Execute / Verify
+            assertFalse(unifiedSANStrategy.getLogicalAccess(values));
         }
     }
 
     @Test
-    void testEnsureLunMapped_ExistingMapping_ReturnsLunNumber() {
+    void testEnsureLunMapped_ExistingMapping_SkipsCreate() {
         // Setup
         String svmName = "svm1";
         String lunName = "/vol/vol1/lun1";
         String accessGroupName = "igroup1";
 
-        LunMap lunMap = new LunMap();
-        lunMap.setLogicalUnitNumber(2);
-
         OntapResponse<LunMap> response = new OntapResponse<>();
-        response.setRecords(List.of(lunMap));
+        response.setRecords(List.of(new LunMap()));
 
         try (MockedStatic<OntapStorageUtils> utilityMock = mockStatic(OntapStorageUtils.class)) {
             utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
@@ -917,16 +896,16 @@ class UnifiedSANStrategyTest {
             when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap())).thenReturn(response);
 
             // Execute
-            String result = unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
+            unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
 
             // Verify
-            assertEquals("2", result);
             verify(sanFeignClient, never()).createLunMap(any(), anyBoolean(), any());
         }
     }
 
     @Test
-    void testEnsureLunMapped_CreatesNewMapping_ReturnsEmptyString() {
+    void testEnsureLunMapped_CreatesNewMapping_SingleLookup() {
+        // Setup
         String svmName = "svm1";
         String lunName = "/vol/vol1/lun1";
         String accessGroupName = "igroup1";
@@ -942,11 +921,12 @@ class UnifiedSANStrategyTest {
             when(sanFeignClient.createLunMap(eq(authHeader), eq(false), any(LunMap.class)))
                     .thenReturn(new OntapResponse<>());
 
-            String result = unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
+            // Execute
+            unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
 
-            assertEquals("", result);
-            assertLunMapQuery(svmName, lunName, accessGroupName);
-            assertLunMapRequest(svmName, lunName, accessGroupName);
+            // Verify: one existence lookup and one create, no follow-up lookup
+            verify(sanFeignClient, times(1)).getLunMapResponse(eq(authHeader), anyMap());
+            verify(sanFeignClient).createLunMap(eq(authHeader), eq(false), any(LunMap.class));
         }
     }
 
@@ -2221,7 +2201,7 @@ class UnifiedSANStrategyTest {
     }
 
     @Test
-    void testEnableLogicalAccess_CreateFails_ThrowsOntapError() {
+    void testEnableLogicalAccess_CreateLunMapFails_ThrowsException() {
         Map<String, String> values = new HashMap<>();
         values.put(OntapStorageConstants.SVM_DOT_NAME, "svm1");
         values.put(OntapStorageConstants.LUN_DOT_NAME, "/vol/vol1/lun1");
@@ -2231,13 +2211,13 @@ class UnifiedSANStrategyTest {
             utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
                     .thenReturn(authHeader);
 
-            doThrow(new RuntimeException("ONTAP unavailable")).when(sanFeignClient)
-                    .createLunMap(eq(authHeader), eq(false), any(LunMap.class));
+            when(sanFeignClient.createLunMap(eq(authHeader), eq(false), any(LunMap.class)))
+                    .thenThrow(new RuntimeException("Failed to create LunMap"));
 
             CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class,
                 () -> unifiedSANStrategy.enableLogicalAccess(values));
 
-            assertTrue(thrown.getMessage().contains("Failed to create LunMap: ONTAP unavailable"), thrown.getMessage());
+            assertTrue(thrown.getMessage().contains("Failed to create LunMap: Failed to create LunMap"), thrown.getMessage());
             assertLunMapRequest("svm1", "/vol/vol1/lun1", "igroup1");
         }
     }
@@ -2316,15 +2296,14 @@ class UnifiedSANStrategyTest {
             utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
                     .thenReturn(authHeader);
 
-            when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap()))
-                    .thenReturn(emptyResponse);
-
+            // Single lookup returns empty (no existing mapping), then the map is created
+            when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap())).thenReturn(emptyResponse);
             when(sanFeignClient.createLunMap(eq(authHeader), eq(false), any(LunMap.class)))
                     .thenReturn(new OntapResponse<>());
 
-            String result = unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
+            unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
 
-            assertEquals("", result);
+            verify(sanFeignClient, times(1)).getLunMapResponse(eq(authHeader), anyMap());
             verify(sanFeignClient).createLunMap(eq(authHeader), eq(false), any(LunMap.class));
         }
     }
@@ -2342,16 +2321,14 @@ class UnifiedSANStrategyTest {
             utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
                     .thenReturn(authHeader);
 
-            when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap()))
-                    .thenReturn(emptyResponse);
-
-            doThrow(new RuntimeException("ONTAP unavailable")).when(sanFeignClient)
-                    .createLunMap(eq(authHeader), eq(false), any(LunMap.class));
+            when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap())).thenReturn(emptyResponse);
+            when(sanFeignClient.createLunMap(eq(authHeader), eq(false), any(LunMap.class)))
+                    .thenThrow(new RuntimeException("ONTAP rejected lun-map create"));
 
             CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class,
                 () -> unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName));
 
-            assertTrue(thrown.getMessage().contains("Failed to create LunMap: ONTAP unavailable"), thrown.getMessage());
+            assertTrue(thrown.getMessage().contains("Failed to create LunMap: ONTAP rejected lun-map create"), thrown.getMessage());
             assertLunMapQuery(svmName, lunName, accessGroupName);
             assertLunMapRequest(svmName, lunName, accessGroupName);
         }
@@ -2708,7 +2685,7 @@ class UnifiedSANStrategyTest {
     }
 
     @Test
-    void testGetLogicalAccess_EmptyResponse_ReturnsNull() {
+    void testGetLogicalAccess_EmptyResponse_ReturnsFalse() {
         Map<String, String> values = new HashMap<>();
         values.put(OntapStorageConstants.SVM_DOT_NAME, "svm1");
         values.put(OntapStorageConstants.LUN_DOT_NAME, "/vol/vol1/lun1");
@@ -2723,9 +2700,25 @@ class UnifiedSANStrategyTest {
 
             when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap())).thenReturn(emptyResponse);
 
-            String result = unifiedSANStrategy.getLogicalAccess(values);
+            assertFalse(unifiedSANStrategy.getLogicalAccess(values));
+        }
+    }
 
-            assertNull(result);
+    @Test
+    void testGetLogicalAccess_ExceptionThrown_ReturnsFalse() {
+        Map<String, String> values = new HashMap<>();
+        values.put(OntapStorageConstants.SVM_DOT_NAME, "svm1");
+        values.put(OntapStorageConstants.LUN_DOT_NAME, "/vol/vol1/lun1");
+        values.put(OntapStorageConstants.IGROUP_DOT_NAME, "igroup1");
+
+        try (MockedStatic<OntapStorageUtils> utilityMock = mockStatic(OntapStorageUtils.class)) {
+            utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
+                    .thenReturn(authHeader);
+
+            when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap()))
+                    .thenThrow(new RuntimeException("Connection failed"));
+
+            assertFalse(unifiedSANStrategy.getLogicalAccess(values));
         }
     }
 
@@ -2766,17 +2759,14 @@ class UnifiedSANStrategyTest {
     }
 
     @Test
-    void testEnsureLunMapped_ExistingMapping_ReturnsExistingNumber() {
+    void testEnsureLunMapped_ExistingMapping_DoesNotCreateAgain() {
         // Setup
         String svmName = "svm1";
         String lunName = "/vol/vol1/lun1";
         String accessGroupName = "igroup1";
 
-        LunMap lunMap = new LunMap();
-        lunMap.setLogicalUnitNumber(3);
-
         OntapResponse<LunMap> response = new OntapResponse<>();
-        response.setRecords(List.of(lunMap));
+        response.setRecords(List.of(new LunMap()));
 
         try (MockedStatic<OntapStorageUtils> utilityMock = mockStatic(OntapStorageUtils.class)) {
             utilityMock.when(() -> OntapStorageUtils.generateAuthHeader("admin", "password"))
@@ -2785,10 +2775,8 @@ class UnifiedSANStrategyTest {
             when(sanFeignClient.getLunMapResponse(eq(authHeader), anyMap())).thenReturn(response);
 
             // Execute
-            String result = unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
+            unifiedSANStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
 
-            // Verify
-            assertEquals("3", result);
             // Verify createLunMap was NOT called
             verify(sanFeignClient, never()).createLunMap(any(), anyBoolean(), any(LunMap.class));
         }
@@ -3836,11 +3824,11 @@ class UnifiedSANStrategyTest {
 
     @Test
     public void enableLogicalAccessAcceptsAlreadyMappedLunAndFailsOnOtherErrors() {
-        assertEquals("", unifiedSANStrategy.enableLogicalAccess(mapValues()));
+        assertDoesNotThrow(() -> unifiedSANStrategy.enableLogicalAccess(mapValues()));
 
         when(sanFeignClient.createLunMap(anyString(), anyBoolean(), any(LunMap.class)))
                 .thenThrow(new IllegalStateException("LUN already mapped to this group"));
-        assertEquals("", unifiedSANStrategy.enableLogicalAccess(mapValues()));
+        assertDoesNotThrow(() -> unifiedSANStrategy.enableLogicalAccess(mapValues()));
 
         doThrow(new IllegalStateException("ontap down")).when(sanFeignClient).createLunMap(anyString(), anyBoolean(), any(LunMap.class));
         CloudRuntimeException failed = assertThrows(CloudRuntimeException.class, () -> unifiedSANStrategy.enableLogicalAccess(mapValues()));
@@ -3892,55 +3880,38 @@ class UnifiedSANStrategyTest {
     }
 
     @Test
-    public void getLogicalAccessReturnsLunNumberOrNull() {
-        LunMap withNumber = new LunMap();
-        withNumber.setLogicalUnitNumber(3);
-        when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(new OntapResponse<>(List.of(withNumber)));
-        assertEquals("3", unifiedSANStrategy.getLogicalAccess(mapValues()));
-
+    public void getLogicalAccessReturnsTrueOnlyWhenMapExists() {
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(new OntapResponse<>(List.of(new LunMap())));
-        assertNull(unifiedSANStrategy.getLogicalAccess(mapValues()));
+        assertTrue(unifiedSANStrategy.getLogicalAccess(mapValues()));
 
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(null);
-        assertNull(unifiedSANStrategy.getLogicalAccess(mapValues()));
+        assertFalse(unifiedSANStrategy.getLogicalAccess(mapValues()));
 
         OntapResponse<LunMap> nullRecords = new OntapResponse<>();
         nullRecords.setRecords(null);
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(nullRecords);
-        assertNull(unifiedSANStrategy.getLogicalAccess(mapValues()));
+        assertFalse(unifiedSANStrategy.getLogicalAccess(mapValues()));
 
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(new OntapResponse<>(new ArrayList<>()));
-        assertNull(unifiedSANStrategy.getLogicalAccess(mapValues()));
+        assertFalse(unifiedSANStrategy.getLogicalAccess(mapValues()));
 
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenThrow(feignException(500, "ontap down"));
-        assertNull(unifiedSANStrategy.getLogicalAccess(mapValues()));
+        assertFalse(unifiedSANStrategy.getLogicalAccess(mapValues()));
 
-        assertLunMapQueries(6, "svm1", "lun", "g");
+        assertLunMapQueries(5, "svm1", "lun", "g");
     }
 
     @Test
     public void ensureLunMappedReusesExistingMapOrCreatesOne() {
         LunMap existing = new LunMap();
-        existing.setLogicalUnitNumber(5);
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(new OntapResponse<>(List.of(existing)));
-        assertEquals("5", unifiedSANStrategy.ensureLunMapped("svm1", "lun", "g"));
+        unifiedSANStrategy.ensureLunMapped("svm1", "lun", "g");
         verify(sanFeignClient, never()).createLunMap(anyString(), anyBoolean(), any(LunMap.class));
 
         when(sanFeignClient.getLunMapResponse(anyString(), anyMap())).thenReturn(null);
-        assertEquals("", unifiedSANStrategy.ensureLunMapped("svm1", "lun", "g"));
+        unifiedSANStrategy.ensureLunMapped("svm1", "lun", "g");
         assertLunMapQueries(2, "svm1", "lun", "g");
         assertLunMapRequests(1, "svm1", "lun", "g");
-    }
-
-    @Test
-    public void ensureLunMappedFailsWhenMappingReturnsNothing() {
-        UnifiedSANStrategy spied = spy(unifiedSANStrategy);
-        doReturn(null).when(spied).getLogicalAccess(anyMap());
-        doReturn(null).when(spied).enableLogicalAccess(anyMap());
-
-        CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class, () -> spied.ensureLunMapped("svm1", "lun", "g"));
-
-        assertTrue(thrown.getMessage().contains("Failed to map LUN [lun] to iGroup [g]"), thrown.getMessage());
     }
 
     // -------------------------------------------------------- revertSnapshotForCloudStackVolume
@@ -4022,7 +3993,6 @@ class UnifiedSANStrategyTest {
             assertEquals(svmName, query.get(OntapStorageConstants.SVM_DOT_NAME));
             assertEquals(lunName, query.get(OntapStorageConstants.LUN_DOT_NAME));
             assertEquals(igroupName, query.get(OntapStorageConstants.IGROUP_DOT_NAME));
-            assertEquals(OntapStorageConstants.LOGICAL_UNIT_NUMBER, query.get(OntapStorageConstants.FIELDS));
         }
     }
 
@@ -4082,7 +4052,6 @@ class UnifiedSANStrategyTest {
         assertEquals(svmName, query.getValue().get(OntapStorageConstants.SVM_DOT_NAME));
         assertEquals(lunName, query.getValue().get(OntapStorageConstants.LUN_DOT_NAME));
         assertEquals(igroupName, query.getValue().get(OntapStorageConstants.IGROUP_DOT_NAME));
-        assertEquals(OntapStorageConstants.LOGICAL_UNIT_NUMBER, query.getValue().get(OntapStorageConstants.FIELDS));
     }
 
     private void assertTemplateCacheCreateWasFor(String lunName, String svmName, long sizeInBytes) {
