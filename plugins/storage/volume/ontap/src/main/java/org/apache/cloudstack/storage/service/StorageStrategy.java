@@ -1332,32 +1332,6 @@ public abstract class StorageStrategy {
             throw new CloudRuntimeException("FlexVolume UUID and snapshot UUID are required to delete an ONTAP snapshot");
         }
 
-        // A snapshot used for a file restore can stay locked for a while; retry only that error.
-        long backoffMs = OntapStorageConstants.ONTAP_SNAPSHOT_LOCKED_INITIAL_BACKOFF_MS;
-        for (int attempt = 1; ; attempt++) {
-            try {
-                deleteFlexVolSnapshotOnce(flexVolUuid, snapshotUuid, snapshotName);
-                return;
-            } catch (CloudRuntimeException e) {
-                if (attempt >= OntapStorageConstants.ONTAP_SNAPSHOT_LOCKED_MAX_ATTEMPTS
-                        || !OntapStorageUtils.isOntapSnapshotLockedError(e)) {
-                    throw e;
-                }
-                logger.warn("deleteFlexVolSnapshotForCloudStackVolume: ONTAP snapshot [{}] (uuid={}) on FlexVol [{}] "
-                        + "is locked, retry {}/{} in {} ms: {}", snapshotName, snapshotUuid, flexVolUuid, attempt,
-                        OntapStorageConstants.ONTAP_SNAPSHOT_LOCKED_MAX_ATTEMPTS - 1, backoffMs, e.getMessage());
-                try {
-                    Thread.sleep(backoffMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new CloudRuntimeException("Interrupted while waiting to retry an ONTAP snapshot delete", ie);
-                }
-                backoffMs = Math.min(backoffMs * 2, OntapStorageConstants.ONTAP_SNAPSHOT_LOCKED_MAX_BACKOFF_MS);
-            }
-        }
-    }
-
-    private void deleteFlexVolSnapshotOnce(String flexVolUuid, String snapshotUuid, String snapshotName) {
         logger.info("deleteFlexVolSnapshotForCloudStackVolume: issuing ONTAP REST delete for snapshot [{}] "
                 + "(uuid={}) on FlexVol [{}]", snapshotName, snapshotUuid, flexVolUuid);
 

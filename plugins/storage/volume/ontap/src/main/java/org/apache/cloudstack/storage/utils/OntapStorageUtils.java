@@ -21,7 +21,6 @@ package org.apache.cloudstack.storage.utils;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 import feign.FeignException;
 import org.apache.cloudstack.storage.feign.model.Lun;
@@ -41,9 +40,6 @@ import com.cloud.utils.exception.CloudRuntimeException;
 public class OntapStorageUtils {
 
     private static final Logger logger = LogManager.getLogger(OntapStorageUtils.class);
-
-    /** HTTP 404 as a whole number, not as part of a longer digit run. */
-    private static final Pattern HTTP_404_PATTERN = Pattern.compile("(?<!\\d)404(?!\\d)");
     private static final String BASIC = "Basic";
     private static final String AUTH_HEADER_COLON = ":";
 
@@ -273,30 +269,13 @@ public class OntapStorageUtils {
         String message = error.getMessage();
         if (message != null) {
             String lower = message.toLowerCase();
-            // "404" must stand alone: object names carry timestamps (for example
-            // "..._20261204043251_...") that contain 404 and would turn other errors into "not found".
-            if (HTTP_404_PATTERN.matcher(lower).find() || lower.contains("not found") || lower.contains("does not exist")
+            if (lower.contains("404") || lower.contains("not found") || lower.contains("does not exist")
                     || lower.contains("entry doesn't exist")) {
                 return true;
             }
         } else {
             logger.warn("Error message is null for exception: {}", error.getClass().getName());
             return false;
-        }
-        return false;
-    }
-
-    /**
-     * Returns true when ONTAP refused a snapshot delete because the snapshot is still locked
-     * ("Snapshot ... has not expired or is locked"). Walks the cause chain because the REST client
-     * message is usually wrapped. Callers may retry this error; any other error should not be retried.
-     */
-    public static boolean isOntapSnapshotLockedError(Throwable error) {
-        for (Throwable t = error; t != null; t = t.getCause()) {
-            String message = t.getMessage();
-            if (message != null && message.toLowerCase().contains("has not expired or is locked")) {
-                return true;
-            }
         }
         return false;
     }

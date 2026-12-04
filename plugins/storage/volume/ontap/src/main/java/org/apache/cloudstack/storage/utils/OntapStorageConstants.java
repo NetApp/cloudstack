@@ -171,10 +171,6 @@ public class OntapStorageConstants {
     public static final int ONTAP_SFSR_JOB_POLL_INTERVAL_MS = 2000;
     public static final int ONTAP_SNAPSHOT_DELETE_JOB_MAX_RETRIES = 30;
     public static final int ONTAP_SNAPSHOT_DELETE_JOB_POLL_INTERVAL_MS = 2000;
-    /** Retries for an ONTAP snapshot delete refused as "has not expired or is locked". */
-    public static final int ONTAP_SNAPSHOT_LOCKED_MAX_ATTEMPTS = 6;
-    public static final int ONTAP_SNAPSHOT_LOCKED_INITIAL_BACKOFF_MS = 10000;
-    public static final int ONTAP_SNAPSHOT_LOCKED_MAX_BACKOFF_MS = 120000;
     /** Retry settings for FlexVolume create/resize/delete job polling. */
     public static final int ONTAP_FLEXVOL_JOB_POLL_INTERVAL_MS = 2000;
     public static final int ONTAP_FLEXVOL_RESOLVE_MAX_RETRIES = 30;
