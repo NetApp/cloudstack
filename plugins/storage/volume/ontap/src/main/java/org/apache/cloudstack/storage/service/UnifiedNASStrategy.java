@@ -250,7 +250,6 @@ public class UnifiedNASStrategy extends NASStrategy {
             throw new CloudRuntimeException("Failed to resize file, invalid size " + sizeInBytes);
         }
 
-        DataObject volumeInfo = cloudstackVolume.getVolumeInfo();
         Answer answer = resizeVolumeOnKVMHost(cloudstackVolume, sizeInBytes);
         if (answer == null || !answer.getResult()) {
             String errMsg = answer != null ? answer.getDetails() : "Failed to resize qcow2 on KVM host";
@@ -260,7 +259,8 @@ public class UnifiedNASStrategy extends NASStrategy {
         if (cloudstackVolume.getFile() != null && cloudstackVolume.getFile().getQosPolicy() != null) {
             updateCloudStackVolume(cloudstackVolume);
         }
-        logger.info("resizeCloudStackVolume: Resized volume [{}] to {} bytes", volumeInfo.getUuid(), sizeInBytes);
+        logger.info("resizeCloudStackVolume: Resized volume [{}] to {} bytes",
+                cloudstackVolume.getVolumeInfo().getUuid(), sizeInBytes);
     }
 
     private Answer resizeVolumeOnKVMHost(CloudStackVolume cloudstackVolume, long sizeInBytes) {
