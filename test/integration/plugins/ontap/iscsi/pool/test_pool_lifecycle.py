@@ -488,10 +488,13 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
                 "SVM '%s'; cannot build an unsatisfiable request"
                 % self.svm_name
             )
-        requested = int(max_free) + 1024 ** 3
+        # Use 16 GiB above max_free so concurrent pool deletions in the sibling
+        # NFS3 lane (~1.6–3 GiB FlexVols) cannot make this request satisfiable.
+        overshoot_bytes = 16 * (1024 ** 3)
+        requested = int(max_free) + overshoot_bytes
         if requested > TestData.ONTAP_MAX_VOLUME_SIZE:
             self.skipTest(
-                "Largest aggregate free space (%d B) + 1 GiB exceeds the "
+                "Largest aggregate free space (%d B) + 16 GiB exceeds the "
                 "ONTAP FlexVol maximum (%d B); the request would be refused "
                 "for the size limit rather than the aggregate shortage"
                 % (max_free, TestData.ONTAP_MAX_VOLUME_SIZE)
@@ -1658,7 +1661,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - the pool is removed from CloudStack
           - ONTAP: the FlexVol is deleted
         """
-        other_pools = self._other_ontap_pools_on_svm(None)
+        other_pools = self._other_ontap_pools_on_svm(None, protocol="ISCSI")
         if other_pools:
             self.skipTest(
                 "Pre-deleting SVM-wide igroups requires exclusive SVM use; "
