@@ -15,19 +15,75 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Snapshot retry helpers for ONTAP Marvin tests.
+"""Shared helpers for ONTAP snapshot Marvin tests.
 
 ONTAP can refuse a snapshot create or delete for a while after a file restore
 (a revert), and CloudStack can reject a call while another snapshot task is
 running. These helpers retry only those refusals; any other error is raised
-at once.
+at once. The module also provides the shared fixtures, workflows, assertions,
+and cleanup used by the NFS3 and iSCSI snapshot volume and template suites.
 """
 
+import base64
 import logging
+import random
+import re
 import threading
 import time
+import unittest
 
-_retry_logger = logging.getLogger("snapshot_helper")
+from marvin.cloudstackAPI import (
+    attachVolume as attachVolumeAPI,
+    createNetwork as createNetworkAPI,
+    createStoragePool as createStoragePoolAPI,
+    createVolume as createVolumeAPI,
+    deleteNetwork as deleteNetworkAPI,
+    deleteTemplate as deleteTemplateAPI,
+    deleteVolume as deleteVolumeAPI,
+    deployVirtualMachine as deployVirtualMachineAPI,
+    destroyVolume as destroyVolumeAPI,
+    destroyVirtualMachine as destroyVirtualMachineAPI,
+    detachVolume as detachVolumeAPI,
+    enableStorageMaintenance,
+    listNetworkOfferings as listNetworkOfferingsAPI,
+    listNetworks as listNetworksAPI,
+    listTemplates as listTemplatesAPI,
+    listVirtualMachines as listVirtualMachinesAPI,
+    listVolumes as listVolumesAPI,
+    queryAsyncJobResult,
+    stopVirtualMachine as stopVirtualMachineAPI,
+    updateStoragePool as updateStoragePoolAPI,
+)
+from marvin.lib.base import (
+    Account,
+    DiskOffering,
+    ServiceOffering,
+    Snapshot,
+    StoragePool,
+    VmSnapshot,
+)
+from marvin.codes import JOB_INPROGRESS
+from marvin.lib.common import list_storage_pools
+
+from guest_ssh import GuestSsh, guest_credentials, new_token, open_ssh_port
+from ontap_test_base import (
+    OntapRestClient,
+    OntapTestBase,
+    _is_rejected,
+    _list_vms_cmd,
+    _list_vols_cmd,
+    _wait_for_vm_state,
+    get_datacenter_config,
+)
+from helpers import template_cache_util as tcu
+from helpers.template_cache_base import (
+    find_ready_kvm_template,
+    tagged_compute_offering_data,
+    template_cache_capacity_bytes,
+)
+
+
+logger = logging.getLogger("snapshot_helper")
 
 
 def run_concurrent(*callables):
@@ -96,7 +152,7 @@ def delete_with_lock_retry(delete_fn, attempts=10, pause=20):
         except Exception as exc:
             if attempt == attempts or not is_delete_rejected(exc):
                 raise
-            _retry_logger.warning("snapshot delete rejected, retry %d/%d: %s",
+            logger.warning("snapshot delete rejected, retry %d/%d: %s",
                            attempt, attempts, exc)
             time.sleep(pause)
 
@@ -112,7 +168,7 @@ def create_with_retry(create_fn, attempts=6, pause=20):
         except Exception as exc:
             if attempt == attempts or not is_rejected(exc):
                 raise
-            _retry_logger.warning("snapshot create rejected, retry %d/%d: %s",
+            logger.warning("snapshot create rejected, retry %d/%d: %s",
                            attempt, attempts, exc)
             time.sleep(pause)
 
@@ -135,7 +191,7 @@ def run_concurrent_with_retry(*callables, attempts=6, pause=20):
         pending = still_pending
         if not pending:
             break
-        _retry_logger.warning("concurrent call rejected, retry %d/%d", attempt, attempts)
+        logger.warning("concurrent call rejected, retry %d/%d", attempt, attempts)
         time.sleep(pause)
     return results
 
@@ -172,78 +228,12 @@ def snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=6, pause=20)
             return snap
         if not retryable or attempt == attempts:
             break
-        _retry_logger.warning("snapshot/revert rejected, retry %d/%d: %s",
+        logger.warning("snapshot/revert rejected, retry %d/%d: %s",
                        attempt, attempts, last_errors)
         time.sleep(pause)
     raise AssertionError(
         "Snapshot-while-revert failed after %d attempt(s): %s"
         % (attempt, last_errors))
-
-
-# ---------------------------------------------------------------------------
-# Shared snapshot-suite base
-# ---------------------------------------------------------------------------
-
-import base64
-import logging
-import random
-import re
-import time
-import unittest
-
-from marvin.cloudstackAPI import (
-    attachVolume as attachVolumeAPI,
-    createNetwork as createNetworkAPI,
-    createStoragePool as createStoragePoolAPI,
-    createVolume as createVolumeAPI,
-    deleteNetwork as deleteNetworkAPI,
-    deleteTemplate as deleteTemplateAPI,
-    deleteVolume as deleteVolumeAPI,
-    deployVirtualMachine as deployVirtualMachineAPI,
-    destroyVolume as destroyVolumeAPI,
-    destroyVirtualMachine as destroyVirtualMachineAPI,
-    detachVolume as detachVolumeAPI,
-    enableStorageMaintenance,
-    listNetworkOfferings as listNetworkOfferingsAPI,
-    listNetworks as listNetworksAPI,
-    listTemplates as listTemplatesAPI,
-    listVirtualMachines as listVirtualMachinesAPI,
-    listVolumes as listVolumesAPI,
-    queryAsyncJobResult,
-    stopVirtualMachine as stopVirtualMachineAPI,
-    updateStoragePool as updateStoragePoolAPI,
-)
-from marvin.lib.base import (
-    Account,
-    DiskOffering,
-    ServiceOffering,
-    Snapshot,
-    StoragePool,
-    VmSnapshot,
-)
-from marvin.codes import JOB_INPROGRESS
-from marvin.lib.common import list_storage_pools
-
-from guest_ssh import GuestSsh, guest_credentials, new_token, open_ssh_port
-from ontap_test_base import (
-    OntapRestClient,
-    OntapTestBase,
-    _is_rejected,
-    _list_vms_cmd,
-    _list_vols_cmd,
-    _wait_for_vm_state,
-    get_datacenter_config,
-)
-from helpers import template_cache_util as tcu
-from helpers.template_cache_base import (
-    find_ready_kvm_template,
-    tagged_compute_offering_data,
-    template_cache_capacity_bytes,
-)
-
-
-logger = logging.getLogger("OntapSnapshotBase")
-
 
 # What differs between the protocols: ontap.cfg key, labels, pool URL scheme and
 # the names of the resources the suites create.
