@@ -839,13 +839,53 @@ class OntapRestClient:
             resp.get("path") or resp.get("name") or resp.get("qos_policy")
         ):
             records = [resp]
-        wanted = str(file_name)
+        wanted = str(file_name).strip("/")
         for record in records or []:
-            if record.get("name") == wanted or record.get("path") == wanted:
+            candidates = []
+            for value in (record.get("name"), record.get("path")):
+                if not value:
+                    continue
+                text = str(value).strip("/")
+                candidates.extend((text, text.rsplit("/", 1)[-1]))
+            if wanted in candidates:
                 return record
-        if records and len(records) == 1:
-            return records[0]
         return None
+
+    def get_qos_policy(self, svm_name, policy_name):
+        """Return the named SVM QoS policy, or None when ONTAP has no match."""
+        data = self._get(
+            "/storage/qos/policies",
+            params={
+                "svm.name": svm_name,
+                "name": policy_name,
+                "fields": "name,uuid,object_count,fixed",
+            },
+        )
+        records = data.get("records", [])
+        return records[0] if records else None
+
+    def delete_qos_policy(self, svm_name, policy_name):
+        """Delete one SVM QoS policy by name. No-op when it is already gone."""
+        policy = self.get_qos_policy(svm_name, policy_name)
+        if not policy:
+            return
+        policy_uuid = policy.get("uuid")
+        if not policy_uuid:
+            return
+        self._delete("/storage/qos/policies/%s" % policy_uuid)
+
+    def is_all_flash(self):
+        """True when every cluster node reports is_all_flash_optimized."""
+        data = self._get(
+            "/cluster/nodes",
+            params={"fields": "name,is_all_flash_optimized"},
+        )
+        records = [r for r in data.get("records", []) if r]
+        if not records:
+            raise RuntimeError(
+                "ONTAP returned no cluster nodes; cannot tell AFF from FAS"
+            )
+        return all(bool(node.get("is_all_flash_optimized")) for node in records)
 
     def _unmap_lun(self, svm_name, lun_uuid):
         """Best-effort removal of all lun-maps for a LUN UUID."""
@@ -1437,7 +1477,10 @@ class OntapTestBase(cloudstackTestCase):
         so_cmd = listServiceOfferingsAPI.listServiceOfferingsCmd()
         offerings = cls.apiClient.listServiceOfferings(so_cmd) or []
         if offerings:
-            offerings.sort(key=lambda s: getattr(s, "memory", 9999))
+            # Custom offerings report memory=None. getattr's default is
+            # used only when the attribute is missing, so treat None as large
+            # and keep a real offering first.
+            offerings.sort(key=lambda s: getattr(s, "memory", None) or 9999)
             cls.service_offering_id = offerings[0].id
 
         cls.network_id = None
@@ -1559,21 +1602,26 @@ class OntapTestBase(cloudstackTestCase):
             % (label, vol_id, vm_id, getattr(vol, "virtualmachineid", None)),
         )
 
-    def _detach_volume_if_attached(self, vol_id):
-        """Detach the volume when a VM holds it. No-op otherwise."""
-        vols = self.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
+    @classmethod
+    def _detach_volume_if_attached(cls, vol_id):
+        """Detach the volume when a VM holds it, then wait until it is free.
+
+        A classmethod so tearDownClass can call it. The wait gives deleteVolume
+        a volume that CloudStack no longer reports as attached.
+        """
+        vols = cls.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
         if not vols or not getattr(vols[0], "virtualmachineid", None):
             return
         try:
             cmd = detachVolumeAPI.detachVolumeCmd()
             cmd.id = vol_id
-            self.apiClient.detachVolume(cmd)
+            cls.apiClient.detachVolume(cmd)
         except Exception as e:
             logger.warning("Could not detach volume %s: %s" % (vol_id, e))
             return
         deadline = time.time() + 120
         while time.time() < deadline:
-            vols = self.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
+            vols = cls.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
             if not vols or not getattr(vols[0], "virtualmachineid", None):
                 return
             time.sleep(5)
@@ -1912,6 +1960,54 @@ class OntapTestBase(cloudstackTestCase):
         cmd.listall = True
         vols = self.apiClient.listVolumes(cmd) or []
         return vols[0] if vols else None
+
+    def _qos_backend_record(self, volume, pool_name, protocol):
+        """Return the ONTAP file or LUN that backs a CloudStack volume."""
+        if protocol == "NFS3":
+            path = getattr(volume, "path", None)
+            if not path:
+                return None
+            return self.ontap.get_nfs_file(pool_name, path)
+        lun_path = "/vol/%s/%s" % (pool_name, volume.name.replace("-", "_"))
+        return self.ontap.get_lun(self.svm_name, lun_path)
+
+    def _assert_volume_has_no_qos(self, volume, pool_name, protocol):
+        """A disk with no IOPS stays at 0/0 and has no ONTAP qos_policy.
+
+        NFS reads the qcow2 file on the FlexVol. iSCSI reads the LUN.
+        The FlexVol, export policy, and a LUN count do not show this.
+        """
+        current = volume
+        deadline = time.time() + 120
+        last = "missing"
+        while time.time() < deadline:
+            listed = self._get_cs_volume(volume.id)
+            if listed is not None:
+                current = listed
+                last = getattr(current, "state", "")
+                if str(last).lower() == "ready":
+                    break
+            time.sleep(5)
+        else:
+            self.fail(
+                "volume %s did not become Ready (last state %s)"
+                % (volume.id, last)
+            )
+        self.assertEqual(int(getattr(current, "miniops", 0) or 0), 0)
+        self.assertEqual(int(getattr(current, "maxiops", 0) or 0), 0)
+
+        deadline = time.time() + 90
+        seen = "missing"
+        while time.time() < deadline:
+            current = self._get_cs_volume(volume.id) or current
+            record = self._qos_backend_record(current, pool_name, protocol)
+            if record is not None:
+                policy = record.get("qos_policy") or {}
+                seen = policy.get("name") if isinstance(policy, dict) else policy
+                if not seen or str(seen).lower() == "none":
+                    return current
+            time.sleep(5)
+        self.fail("volume %s still has QoS policy %s" % (volume.id, seen))
 
     def _volume_exists_in_cs(self, vol_id):
         """Return True if the volume is still listed by CloudStack."""
@@ -2614,24 +2710,56 @@ class OntapTestBase(cloudstackTestCase):
             "(got %d, want %d)" % (label, after_ontap, before_ontap),
         )
 
-    def _create_volume(self, pool_id):
-        """Create a data volume on the given pool; uses _vol_name_prefix."""
+    def _create_volume(self, pool_id, offering=None, size=None, miniops=None,
+                       maxiops=None, name=None):
+        """Create a data volume on the given pool.
+
+        With no extras, the class disk offering and a generated name are used.
+        When offering is set, size, miniops, and maxiops are sent only when
+        given, and the volume is tracked for QoS cleanup.
+        """
         cmd = createVolumeAPI.createVolumeCmd()
-        cmd.name = "%s_%d" % (self._vol_name_prefix, random.randint(0, 99999))
-        cmd.diskofferingid = self.disk_offering_id
+        if name is not None:
+            cmd.name = name
+        elif offering is not None:
+            cmd.name = "%s%d" % (
+                self._vol_name_prefix, random.randint(100000, 999999))
+        else:
+            cmd.name = "%s_%d" % (self._vol_name_prefix, random.randint(0, 99999))
+        if offering is not None:
+            cmd.diskofferingid = offering.id
+        else:
+            cmd.diskofferingid = self.disk_offering_id
         cmd.zoneid = self.zone.id
         cmd.storageid = pool_id
         cmd.account = self.account.name
         cmd.domainid = self.domain.id
-        return self.apiClient.createVolume(cmd)
+        if size is not None:
+            cmd.size = int(size)
+        if miniops is not None:
+            cmd.miniops = int(miniops)
+        if maxiops is not None:
+            cmd.maxiops = int(maxiops)
+        volume = self.apiClient.createVolume(cmd)
+        if offering is not None:
+            self._remember_volume(volume)
+        return volume
 
-    def _resize_volume(self, volume_id, size_gib, shrink_ok=False):
-        """Resize a volume to ``size_gib`` through the CloudStack API."""
+    def _resize_volume(self, volume_id, size_gib=None, shrink_ok=False,
+                       disk_offering=None):
+        """Resize a volume by size, or move it onto another disk offering.
+
+        A fixed offering supplies its own size, so no size is sent when
+        disk_offering is set. The API rejects a size on a non-custom offering.
+        """
         cmd = resizeVolumeAPI.resizeVolumeCmd()
         cmd.id = volume_id
-        cmd.size = size_gib
-        if shrink_ok:
-            cmd.shrinkok = True
+        if disk_offering is not None:
+            cmd.diskofferingid = disk_offering.id
+        else:
+            cmd.size = size_gib
+            if shrink_ok:
+                cmd.shrinkok = True
         return self.apiClient.resizeVolume(cmd)
 
     def _poll_volume_size(self, volume_id, expected_bytes, timeout=180,
