@@ -286,6 +286,7 @@ public class UnifiedNASStrategy extends NASStrategy {
         // when the driver recorded it, so the agent does not see current == new and skip the grow.
         Long clonedFileSize = cloudstackVolume.getCurrentSize();
         long currentSize = clonedFileSize != null && clonedFileSize > 0 ? clonedFileSize : volume.getSize();
+        // TODO: Remove this volume resize call and update size from control path once NFS pool type is supported.
         ResizeVolumeCommand cmd = new ResizeVolumeCommand(volume.getPath(), new StorageFilerTO(storagePool),
                 currentSize, sizeInBytes, false, instanceName);
 
