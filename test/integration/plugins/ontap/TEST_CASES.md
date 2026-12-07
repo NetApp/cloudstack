@@ -571,4 +571,4 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | iSCSI Snapshot to Volume | iSCSI | Cluster | 24 | ✅ |
 | iSCSI Snapshot to Template | iSCSI | Cluster | 17 | ✅ |
 | iSCSI Template Cache Negative | iSCSI | Cluster | 3 | 🆕 |
-| **Total** | | | **290** | **Resize and snapshot cases pending lab validation; snapshot-to-volume and snapshot-to-template suites not yet lab-run** |
+| **Total** | | | **290** | **Dedicated snapshot-to-volume and snapshot-to-template suites passed; resize and VM-suite snapshot cases pending lab validation** |
