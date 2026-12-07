@@ -44,7 +44,7 @@ Workflow:
   16  Chain template-1 -> VM-1 -> template-2 -> VM-2, preserving ROOT only
   17  Destroy the VMs, delete the data volume and the pool
 
-Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_base.py.
+Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_helper.py.
 
 Guest login for the CentOS 5.5 template comes from ontap.cfg
 (cloudstack.templateUsername / templatePassword); see guest_ssh.py.
@@ -78,7 +78,7 @@ from marvin.codes import JOB_SUCCEEDED
 
 from guest_ssh import GuestSsh, close_ssh_port, new_token, open_ssh_port
 
-from helpers.snapshot_base import OntapSnapshotBase
+from helpers.snapshot_helper import OntapSnapshotBase
 from ontap_test_base import _list_vms_cmd
 
 

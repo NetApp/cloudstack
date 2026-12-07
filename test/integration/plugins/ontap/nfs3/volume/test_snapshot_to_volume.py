@@ -47,7 +47,7 @@ Workflow:
   20  Reject createVolume when only another pool is available
   21  Reject createVolume when required snapshot metadata is missing
   22  Destroy both VMs, delete the data volume and the pool
-Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_base.py.
+Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_helper.py.
 
 Guest login for the CentOS 5.5 template comes from ontap.cfg
 (cloudstack.templateUsername / templatePassword); see guest_ssh.py.
@@ -76,7 +76,7 @@ from marvin.codes import JOB_SUCCEEDED
 
 from guest_ssh import new_token
 
-from helpers.snapshot_base import (
+from helpers.snapshot_helper import (
     REQUIRED_SNAPSHOT_DETAILS,
     FAILED_VOLUME_STATES,
     OntapSnapshotBase,
