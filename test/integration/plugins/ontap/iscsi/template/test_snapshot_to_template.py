@@ -21,7 +21,7 @@ Snapshot-to-template integration tests for ONTAP iSCSI primary storage (Marvin).
 Create templates from ROOT and DATA volume snapshots of a running VM, deploy VMs
 from them, and check the snapshots and templates in CloudStack and in ONTAP.
 
-Tests are numbered test_01 ... test_16 and must run in that order.  Each step
+Tests are numbered test_01 ... test_17 and must run in that order.  Each step
 builds on the shared state established by the previous step.
 
 Workflow:
@@ -41,7 +41,8 @@ Workflow:
   14  Reject createTemplate with an empty name or no OS type
   15  One of two creates from the same snapshot succeeds; the other is rejected,
       leaves no template, and the snapshot stays BackedUp
-  16  Destroy the VMs, delete the data volume and the pool
+  16  Chain template-1 -> VM-1 -> template-2 -> VM-2, preserving ROOT only
+  17  Destroy the VMs, delete the data volume and the pool
 
 Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_base.py.
 
@@ -64,6 +65,7 @@ from contextlib import contextmanager
 from nose.plugins.attrib import attr
 
 from marvin.cloudstackAPI import (
+    attachVolume as attachVolumeAPI,
     createTemplate as createTemplateAPI,
     deleteTemplate as deleteTemplateAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
@@ -768,6 +770,52 @@ class TestOntapIscsiSnapshotToTemplate(OntapSnapshotBase):
                          "Primary storage changed after the two template creates")
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_16_destroy_vm_and_cleanup(self):
+    def test_16_template_chain_preserves_root_not_data(self):
+        """Chain two templates; ROOT data follows the chain but DATA does not."""
+        source = self._require_snapshot_vm()
+        self._require_image_store()
+
+        first_root = new_token("chain-root-1")
+        self._write_file(source.id, TEMPLATE_FILE_A, first_root)
+        snap1, names1 = self._snapshot_root(source, "chain source root")
+        template1 = self._create_ready_template(
+            snap1, names1, self._tpl_name("chain-1"))
+        vm1 = self._deploy_from_template(template1.id)
+        self.assertEqual(self._read_file(vm1.id, TEMPLATE_FILE_A), first_root)
+
+        self._detach_volume_if_attached(self.__class__.volume.id)
+        attach = attachVolumeAPI.attachVolumeCmd()
+        attach.id = self.__class__.volume.id
+        attach.virtualmachineid = vm1.id
+        self.apiClient.attachVolume(attach)
+        attached = self._poll_volume_field(
+            self.__class__.volume.id, "virtualmachineid", vm1.id, timeout=120)
+        self.assertIsNotNone(attached, "DATA volume was not attached to chain VM-1")
+
+        second_root = new_token("chain-root-2")
+        data_token = new_token("chain-data")
+        self._write_file(vm1.id, TEMPLATE_FILE_B, second_root)
+        self._write_data_disk_marker(vm1.id, data_token)
+        self.assertEqual(self._read_file(vm1.id, TEMPLATE_FILE_B), second_root)
+        with self._guest_of(vm1.id) as guest:
+            self.assertEqual(guest.read_data_marker(), data_token)
+
+        snap2, names2 = self._snapshot_root(vm1, "chain VM-1 root")
+        template2 = self._create_ready_template(
+            snap2, names2, self._tpl_name("chain-2"))
+        vm2 = self._deploy_from_template(template2.id)
+        self.assertEqual(self._read_file(vm2.id, TEMPLATE_FILE_A), first_root)
+        self.assertEqual(self._read_file(vm2.id, TEMPLATE_FILE_B), second_root)
+
+        cmd = listVolumesAPI.listVolumesCmd()
+        cmd.virtualmachineid = vm2.id
+        cmd.type = "DATADISK"
+        cmd.listall = True
+        self.assertFalse(
+            self.apiClient.listVolumes(cmd) or [],
+            "Chain VM-2 inherited a DATA volume; templates must contain ROOT only")
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_17_destroy_vm_and_cleanup(self):
         """Destroy the VMs, delete the data volume and the pool."""
         self.step_27_destroy_vm_and_cleanup()

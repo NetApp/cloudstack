@@ -897,6 +897,48 @@ class TestOntapIscsiSnapshotToVolume(OntapSnapshotBase):
         self._finish_volume_snapshot(snap.id)
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_23_destroy_vm_and_cleanup(self):
+    def test_23_create_root_snapshot_volume_with_larger_offering(self):
+        """Create a volume from a ROOT snapshot using a larger disk offering."""
+        vm = self._require_snapshot_vm()
+        root = self._root_volume_for_vm(vm.id)
+        gib = 1024 ** 3
+        offering_gib = ((int(root.size) + gib - 1) // gib) + 1
+        offering = DiskOffering.create(
+            self.apiClient,
+            {
+                "name": "OntapISCSIVMLargeDO_%d" % random.randint(0, 99999),
+                "displaytext": "Disk offering larger than the ROOT snapshot",
+                "disksize": offering_gib,
+                "storagetype": "shared",
+                "tags": self.__class__.pool_tags,
+            },
+        )
+        self.__class__._cleanup.append(offering)
+        snap = self._take_volume_snapshot_when_accepted(root.id)
+        clone = None
+        try:
+            response = self._request_clone(
+                snap.id, disk_offering_id=offering.id)
+            self._extra_volume_ids.append(response.id)
+            clone = self._poll_volume_field(
+                response.id, "state", "Ready", timeout=600)
+            self.assertIsNotNone(
+                clone, "Volume from ROOT snapshot with larger offering did not reach Ready")
+            self.assertEqual(clone.diskofferingid, offering.id)
+            self.assertEqual(int(clone.size), offering_gib * gib)
+            self.assertTrue(self._clone_object_exists(clone))
+        finally:
+            if clone is not None:
+                self._remove_clone(clone)
+                self._wait_clone_object_gone(clone)
+            self._finish_volume_snapshot(snap.id)
+            try:
+                offering.delete(self.apiClient)
+                self.__class__._cleanup.remove(offering)
+            except Exception as exc:
+                logger.warning("test_23: disk offering cleanup deferred: %s" % exc)
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_24_destroy_vm_and_cleanup(self):
         """Destroy the VMs, delete the data volume and the pool."""
         self.step_27_destroy_vm_and_cleanup()
