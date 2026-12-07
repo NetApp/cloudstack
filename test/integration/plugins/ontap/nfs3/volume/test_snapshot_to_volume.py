@@ -46,7 +46,8 @@ Workflow:
   19  Reject createVolume with a nonexistent snapshot ID
   20  Reject createVolume when only another pool is available
   21  Reject createVolume when required snapshot metadata is missing
-  22  Destroy both VMs, delete the data volume and the pool
+  22  Create a ROOT-snapshot volume with a larger disk offering
+  23  Destroy both VMs, delete the data volume and the pool
 Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_helper.py.
 
 Guest login for the CentOS 5.5 template comes from ontap.cfg

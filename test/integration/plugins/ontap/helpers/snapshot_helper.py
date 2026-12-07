@@ -472,11 +472,13 @@ class OntapSnapshotBase(OntapTestBase):
             )
             cls.template_id = None
 
+        service_offering_data = tagged_compute_offering_data(
+            tags, "%sSO" % resource_prefix)
+        service_offering_data["displaytext"] = (
+            "ONTAP %s %s SO (tagged)"
+            % (names["label"], purpose.replace("-", "-to-")))
         service_offering = ServiceOffering.create(
-            cls.apiClient,
-            tagged_compute_offering_data(
-                tags, "%sSO" % resource_prefix)
-        )
+            cls.apiClient, service_offering_data)
         cls._cleanup.append(service_offering)
         cls.service_offering_id = service_offering.id
 

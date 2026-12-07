@@ -50,7 +50,8 @@ test/integration/plugins/ontap/
 ├── README.md                     # This file
 │
 ├── helpers/
-│   ├── qos_offerings.py              # Shared QoS fixtures and helpers (no test cases)
+│   ├── snapshot_helper.py             # Shared snapshot retries, fixtures, workflows and cleanup
+│   ├── qos_offerings.py               # Shared QoS fixtures and helpers (no test cases)
 │   └── ...                           # KVM host and template-cache helpers
 │
 ├── nfs3/
@@ -418,6 +419,7 @@ another ONTAP pool is present.
 | iSCSI VM + Volume Attach | `iscsi/instance/test_vm_volume_attach.py` | 29 | Full VM lifecycle; stopped-VM LUN grow, LUN-map checks, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses `cs_tmpl_*` LUN cache |
 | iSCSI Snapshot to Volume | `iscsi/volume/test_snapshot_to_volume.py` | 24 | Own VM setup, then volumes created from ROOT and DATA snapshots: attach, move between VMs, independence from the source, larger offering, rejects (offering, missing snapshot, disabled or second pool, missing metadata, duplicate name), delete-during-create |
 | iSCSI Snapshot to Template | `iscsi/template/test_snapshot_to_template.py` | 17 | Own setup (pool, data volume, VM) then templates created from ROOT and DATA snapshots: deploy and chain them, expunged source, attributes, rejects |
+
 | iSCSI Template Cache Negative | `iscsi/template/test_template_cache_negative.py` | 3 | Tag mismatch; undersized pool; out-of-band cache delete |
 
 For the goal, dependencies, and exact success criteria of every individual test, see [TEST_CASES.md](TEST_CASES.md).
