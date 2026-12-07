@@ -513,6 +513,12 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
      */
     private String recordTemplateCacheOnSpoolRef(StoragePoolVO storagePool, TemplateInfo templateInfo,
                                                  CloudStackVolume created, long sizeInBytes) {
+        if (storagePool == null || storagePool.getId() <= 0) {
+            throw new CloudRuntimeException("Cannot record template cache: storage pool is null or has no id");
+        }
+        if (templateInfo == null || templateInfo.getId() <= 0) {
+            throw new CloudRuntimeException("Cannot record template cache: template info is null or has no id");
+        }
         VMTemplateStoragePoolVO templatePoolRef = findTemplatePoolRef(storagePool.getId(), templateInfo.getId());
         if (sizeInBytes > 0) {
             templatePoolRef.setTemplateSize(sizeInBytes);
