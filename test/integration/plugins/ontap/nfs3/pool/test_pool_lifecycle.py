@@ -612,10 +612,13 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
                 "SVM '%s'; cannot build an unsatisfiable request"
                 % self.svm_name
             )
-        requested = int(max_free) + 1024 ** 3
+        # Use 16 GiB above max_free so concurrent pool deletions in the sibling
+        # iSCSI lane (~1.6–3 GiB FlexVols) cannot make this request satisfiable.
+        overshoot_bytes = 16 * (1024 ** 3)
+        requested = int(max_free) + overshoot_bytes
         if requested > TestData.ONTAP_MAX_VOLUME_SIZE:
             self.skipTest(
-                "Largest aggregate free space (%d B) + 1 GiB exceeds the "
+                "Largest aggregate free space (%d B) + 16 GiB exceeds the "
                 "ONTAP FlexVol maximum (%d B); the request would be refused "
                 "for the size limit rather than the aggregate shortage"
                 % (max_free, TestData.ONTAP_MAX_VOLUME_SIZE)

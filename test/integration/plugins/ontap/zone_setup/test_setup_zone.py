@@ -41,6 +41,7 @@ from ontap_test_base import (
     enable_live_logging,
     ensure_unique_iscsi_initiators,
     log_progress,
+    pin_shared_system_offerings_to_tag,
 )
 from marvin.sshClient import SshClient
 
@@ -741,6 +742,10 @@ class TestAdvancedZoneSetup(cloudstackTestCase):
                     "Primary storage '%s' already exists (id=%s) — skipping."
                     % (pscfg["name"], existing[0].id)
                 )
+                if pscfg.get("tags"):
+                    pin_shared_system_offerings_to_tag(
+                        self.apiClient, pscfg["tags"].split(",")[0].strip()
+                    )
                 continue
 
             cmd = createStoragePoolAPI.createStoragePoolCmd()
@@ -757,6 +762,10 @@ class TestAdvancedZoneSetup(cloudstackTestCase):
             ret = self.apiClient.createStoragePool(cmd)
             self.assertIsNotNone(ret, "createStoragePool returned None for '%s'" % pscfg["name"])
             logger.info("Primary storage '%s' created with id=%s." % (pscfg["name"], ret.id))
+            if pscfg.get("tags"):
+                pin_shared_system_offerings_to_tag(
+                    self.apiClient, pscfg["tags"].split(",")[0].strip()
+                )
 
     # -----------------------------------------------------------------------
     # Step 9 – secondary storage
