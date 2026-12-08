@@ -624,76 +624,17 @@ class TestOntapAsupTelemetry(OntapTestBase):
         self.fail("Could not SSH to the management server: %s" % last_error)
 
     def _restart_management(self):
-        """Restart the management process that is already serving this lab.
+        """Restart the packaged cloudstack-management service.
 
-        A jetty process is restarted with the same command and directory.
-        A systemd unit is restarted only when jetty is not the running server.
+        Automation installs that unit from the Debian package. systemctl
+        reads /etc/default/cloudstack-management, so a JaCoCo agent configured
+        there stays attached after the restart.
         """
         ssh = self._management_ssh()
         script = r"""
 set -u
-# The live server is the Java process. A leftover shell that launched it also
-# contains "mvn" and "jetty:run", and restarting that shell would start a second server.
-pid=$(ps -eo pid=,args= | awk '/[j]etty:run/ && /[j]ava/ {print $1; exit}')
-if [ -z "${pid}" ]; then
-  pid=$(ps -eo pid=,args= | awk '/[m]vn/ && /[j]etty:run/ && $0 !~ /bash/ {print $1; exit}')
-fi
-if [ -n "${pid}" ]; then
-  cwd=$(readlink "/proc/${pid}/cwd")
-  agent=""
-  if [ -f /opt/jacoco/jacocoagent.jar ]; then
-    agent="-javaagent:/opt/jacoco/jacocoagent.jar=output=tcpserver,address=127.0.0.1,port=36320,includes=org.apache.cloudstack.storage.*"
-  fi
-  {
-    echo '#!/bin/bash'
-    echo 'if [ -f /opt/jacoco/jacocoagent.jar ]; then'
-    echo '  case "${MAVEN_OPTS:-}" in'
-    echo '    *jacocoagent*) ;;'
-    echo '    *) export MAVEN_OPTS="${MAVEN_OPTS:-} -javaagent:/opt/jacoco/jacocoagent.jar=output=tcpserver,address=127.0.0.1,port=36320,includes=org.apache.cloudstack.storage.*" ;;'
-    echo '  esac'
-    echo 'fi'
-    printf 'cd %q\n' "$cwd"
-    args=()
-    while IFS= read -r -d '' arg; do
-      args+=("$arg")
-    done < "/proc/${pid}/cmdline"
-    # The previous restart may already have put the agent on the Java command
-    # line. A second -javaagent aborts the JVM during premain.
-    already=0
-    for arg in "${args[@]}"; do
-      if [[ "$arg" == *jacocoagent* ]]; then
-        already=1
-      fi
-    done
-    printf 'exec'
-    inserted=0
-    for arg in "${args[@]}"; do
-      printf ' %q' "$arg"
-      if [ -n "$agent" ] && [ "$already" -eq 0 ] && [ "$inserted" -eq 0 ] && [[ "$arg" == *java ]]; then
-        printf ' %q' "$agent"
-        inserted=1
-      fi
-    done
-    echo
-  } > /tmp/asup-mgmt-start.sh
-  chmod 700 /tmp/asup-mgmt-start.sh
-  kill "$pid"
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -9 "$pid" || true
-    sleep 1
-  fi
-  setsid /tmp/asup-mgmt-start.sh >/tmp/cloudstack-asup-mgmt.log 2>&1 < /dev/null &
-  echo RESTARTED_JETTY
-  exit 0
-fi
 if command -v systemctl >/dev/null 2>&1 \
-    && systemctl is-active --quiet cloudstack-management; then
+    && systemctl cat cloudstack-management >/dev/null 2>&1; then
   systemctl restart cloudstack-management
   echo RESTARTED_SYSTEMD
   exit 0
@@ -704,8 +645,9 @@ exit 1
         output = ssh.execute("bash -s <<'ASUP_RESTART'\n%s\nASUP_RESTART" % script)
         text = "\n".join(output)
         logger.info("Management restart output: %s", text)
-        self.assertTrue(
-            "RESTARTED_JETTY" in text or "RESTARTED_SYSTEMD" in text,
+        self.assertIn(
+            "RESTARTED_SYSTEMD",
+            text,
             "Management server did not restart: %s" % text)
         self._wait_for_api()
         self._wait_for_hosts()
