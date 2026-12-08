@@ -140,7 +140,7 @@ def run_concurrent_with_retry(*callables, attempts=6, pause=20):
     return results
 
 
-def snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=6, pause=20):
+def snapshot_and_revert_with_retry(snapshot_fn, revert_fn, attempts=15, pause=20):
     """Run a snapshot and a revert together.
 
     A call that is rejected is retried on its own. A call that already

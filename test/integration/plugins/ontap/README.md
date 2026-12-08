@@ -31,7 +31,7 @@ CI wiring:
 
 The pipeline installs the version-matched Marvin archive produced by the
 CloudStack package build, stages this directory on a reverted lab VM, runs
-`setup_zone`, and then executes the 6 iSCSI suites and 6 NFS3 suites in two
+`setup_zone`, and then executes the 7 iSCSI suites and 7 NFS3 suites in two
 concurrent protocol lanes. See
 [`private-cicd/docs/PRIVATE-CICD-GUIDE.md`](../../../../private-cicd/docs/PRIVATE-CICD-GUIDE.md)
 for the deployment, health-gate, and artifact contracts.
@@ -285,65 +285,7 @@ test/integration/plugins/ontap/.venv/bin/python \
 
 > **Python 3.10+:** Always invoke legacy nose through `nose_compat.py`. The wrapper restores the `collections.Callable` alias that nose test discovery requires.
 
-> **Concurrency rule of thumb:** Suites *within* the same protocol batch run **sequentially**, while the **iSCSI lane and NFS3 lane run concurrently** after `setup_zone`. See the [DevOps Concurrency Primer](#concurrent-execution--devops-architecture-primer) below for the full CloudStack / KVM / ONTAP resource isolation design.
-
----
-
-## Concurrent Execution & DevOps Architecture Primer
-
-Understanding *which* suites can run concurrently — and *why* others cannot — is a practical way to understand how CloudStack, KVM, and the NetApp ONTAP plugin interact across control plane and data path.
-
-### 1. Execution topology (`setup_zone` → `iSCSI` ∥ `NFS3`)
-
-```text
-Phase 0 (Sequential barrier)
-  └── setup_zone (Zone1, PhysNet1, Pod1, Cluster1, KVM Host, Primary1 [defaultPrim],
-                  Secondary1, System VMs SSVM+CPVM Running, KVM Template Ready)
-         │
-         ├──────────────────────────────────────────────┐
-         ▼                                              ▼
-Phase 1 — Lane A: iSCSI (6 sequential suites)   Phase 1 — Lane B: NFS3 (6 sequential suites)
-  1. iscsi_workflow          (21 tests)           1. nfs3_workflow                   (21 tests)
-  2. iscsi_with_volumes      (13 tests)           2. nfs3_with_volumes               (12 tests)
-  3. iscsi_volume            ( 5 tests)           3. nfs3_volume                     ( 5 tests)
-  4. iscsi_zone_pool         ( 5 tests)           4. zone_pool                       ( 5 tests)
-  5. iscsi_vm_workflow       (29 tests)           5. vm_volume_workflow              (29 tests)
-  6. iscsi_template_cache_neg( 3 tests)           6. nfs3_template_cache_negative    ( 3 tests)
-```
-
-Wall-clock protocol runtime drops from \(t_{\text{iscsi}} + t_{\text{nfs3}}\) (~80–120 min) to \(\max(t_{\text{iscsi}}, t_{\text{nfs3}})\) (~40–60 min).
-
-### 2. Why suites *within* a protocol stay sequential
-
-- **Within iSCSI (shared SAN igroups on ONTAP):**
-  `UnifiedSANStrategy` names ONTAP initiator groups after the **KVM host UUID and SVM** (`cs_<hostUuid>_<svmName>`), **not** per storage pool. All iSCSI pools on the same `(host, SVM)` pair share one igroup:
-  - `iscsi_with_volumes` and `iscsi_zone_pool` snapshot `_capture_igroup_baseline()` in `setUpClass` and assert that pool-only operations leave host igroups untouched.
-  - `iscsi_workflow` (`test_21`) and `iscsi_with_volumes` (`test_09`) intentionally pre-delete the SVM's host igroups directly on ONTAP to test `deleteStoragePool(forced=True)` resilience, and will skip if another **iSCSI** pool exists on the SVM.
-  - Running two iSCSI suites at the same time on one KVM host + SVM would mutate LUN-maps and igroups underneath each other.
-- **Within NFS3 (KVM mount / libvirt negative cases & VM headroom):**
-  Although NFS3 export policies (`cs-<svmName>-<poolName>`) are per-pool, `nfs3_with_volumes` (`test_10`–`test_12`) manipulates host libvirt pools and `/mnt/<pool-uuid>` mounts, and `vm_volume_workflow` deploys up to 3 guest VMs + 1 Virtual Router concurrently for multi-VM snapshot/revert tests. Keeping the 7 NFS3 suites sequential avoids guest RAM and ONTAP aggregate overcommit on single-VM CI labs.
-
-### 3. Why `iSCSI` and `NFS3` can run concurrently without interference
-
-| Layer | iSCSI Lane (`OntapiSCSI`) | NFS3 Lane (`NetworkFilesystem`) | Why they do not conflict |
-| ------- | --------------------------- | --------------------------------- | -------------------------- |
-| **ONTAP objects** | FlexVols (`OntapISCSI_*`, `OntapPoolVol_*`, `OntapZoneISCSI_*`, `OntapLUNTest_*`, `OntapVMVol_*`, `OntapIscsiTmplNeg_*`) + LUNs + SAN igroups (`cs_<hostUuid>_<svmName>`) | FlexVols (`OntapNFS3_*`, `OntapNFS3Vol_*`, `OntapZoneNFS3_*`, `OntapNFS3VolTest_*`, `OntapNFS3VM_*`, `OntapNfsTmplNeg_*`) + export policies (`cs-<svmName>-<poolName>`) + qcow2 files | Disjoint FlexVol prefixes; NFS3 never touches SAN igroups/LUNs; iSCSI never touches NFS export policies |
-| **KVM data path** | `open-iscsi` (`iscsid`) sessions + `/dev/disk/by-path/...` block devices | Kernel NFSv3 client mounts at `/mnt/<pool-uuid>` + libvirt `netfs` pools | Separate kernel subsystems, mount namespaces, and libvirt storage objects |
-| **CloudStack accounts & networks** | Dedicated `test-ontap-*` account per suite; isolated networks `ontap-iscsi-tmpl-cache-net-*` | Dedicated `test-ontap-*` account per suite; isolated networks `ontap-nfs3-tmpl-cache-net-*` | Separate accounts, VLANs, Virtual Routers, and SourceNat public IPs; negative-suite stale cleanup is strictly scoped to its own protocol |
-| **CloudStack storage tags & allocators** | Data/template pools tagged `ontap-iscsi` / `ontap-iscsi-tmpl-cache*` | Data/template pools tagged `ontap-nfs3` / `ontap-nfs3-tmpl-cache*` | System offerings (SSVM, CPVM, Virtual Routers) and untagged helper VM offerings are pinned to `Primary1` (`defaultPrim`), so CloudStack's random `ClusterScopeStoragePoolAllocator` never places a VR or helper ROOT disk onto a transient ONTAP pool in the sibling lane |
-| **Aggregate negative test (`test_01`)** | Requests `max_free + 16 GiB` | Requests `max_free + 16 GiB` | 16 GiB overshoot exceeds any concurrent ~1.6–3 GiB FlexVol deletion in the sibling lane |
-
-### 4. Peak concurrent lab footprint (`iSCSI` ∥ `NFS3`)
-
-When sizing a single-node nested KVM + ONTAP lab VM for concurrent runs:
-
-| Resource | Peak simultaneous usage | Lab requirement |
-| ---------- | ------------------------- | ----------------- |
-| **System VMs** | 1 SSVM + 1 CPVM + up to 2 Virtual Routers (1 per lane) | ~1.5 GiB RAM |
-| **User VMs** | Up to 3 (`iscsi_vm_workflow`) + 3 (`vm_volume_workflow`) = 6 VMs × 512 MiB | ~3.0 GiB RAM (recommend ≥16 GiB total VM RAM including CloudStack + MySQL + KVM) |
-| **Public IPs** | 2 (SSVM, CPVM) + 1 (iSCSI VR) + 1 (NFS3 VR) = **4 IPs** | ≥6 Public IPs in `publicIpRange` (default config allocates 10) |
-| **Guest VLANs** | 1–2 active isolated networks per lane = **2–4 VLANs** | `guestVlanRange` ≥10 VLANs (default `100-300`) |
-| **ONTAP aggregate free space** | Up to 2 pools per lane × ~3 GiB (`templateCacheCapacitybytes = 3 GiB`, thin-provisioned) | ≥15–20 GiB free on the SVM's online aggregate |
+> **Concurrency:** Suites *within* the same protocol batch run **sequentially** (preserving shared class and SAN igroup state), while the **iSCSI and NFS3 protocol batches run concurrently** after `setup_zone` (use `--serial` or `PARALLEL_PROTOCOLS=false` to run sequentially).
 
 ---
 
