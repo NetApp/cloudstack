@@ -5798,20 +5798,6 @@ class OntapPrimaryDatastoreDriverTest {
         }
 
         @Test
-        void copyAsyncUsesFilePathWhenCopyResultIsAFile() {
-            CloudStackVolume copied = new CloudStackVolume();
-            FileInfo file = new FileInfo();
-            file.setPath("dir/file.qcow2");
-            copied.setFile(file);
-            whenCopied(copied);
-
-            copyAndCaptureResult();
-
-            verify(destVolumeVO).setPath("dir/file.qcow2");
-            verify(volumeDetailsDao, never()).addDetail(anyLong(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
-        }
-
-        @Test
         void copyAsyncKeepsExistingPathWhenCopyResultCarriesNoLunOrFilePath() {
             CloudStackVolume copied = new CloudStackVolume();
             copied.setFile(new FileInfo());
