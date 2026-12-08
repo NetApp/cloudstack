@@ -251,63 +251,6 @@ class ProtocolIsolationHelpersTest(unittest.TestCase):
         self.assertEqual(updated, [("sys-1", "defaultPrim")])
 
 
-class RenderPhase2ConfigCapacityTest(unittest.TestCase):
-    def test_template_cache_capacity_defaults_to_3_gib_when_yaml_available(self):
-        try:
-            import yaml  # noqa: F401
-        except ImportError:
-            self.skipTest("PyYAML not installed in host python3")
-
-        render_mod = load_script_module(
-            "render_phase2_config", "render-phase2-config.py"
-        )
-        vm = {
-            "dedicated_ips": {
-                "management_server": "10.0.0.10",
-                "kvm_host": "10.0.0.10",
-                "public": {
-                    "gateway": "10.0.0.1",
-                    "netmask": "255.255.255.0",
-                    "start": "10.0.0.100",
-                    "end": "10.0.0.109",
-                },
-                "pod": {
-                    "gateway": "10.0.0.1",
-                    "netmask": "255.255.255.0",
-                    "start": "10.0.0.80",
-                    "end": "10.0.0.89",
-                },
-            },
-            "zone": {
-                "name": "Zone1",
-                "dns1": "8.8.8.8",
-                "internal_dns1": "10.0.0.250",
-                "guest_vlan_range": "100-200",
-                "primary_storage_url": "nfs://10.0.0.10/export/primary",
-                "secondary_storage_url": "nfs://10.0.0.10/export/secondary",
-                "template_name": "CentOS 5.5(64-bit) no GUI (KVM)",
-                "systemvm_template_url": "http://10.0.0.1/systemvm.qcow2.bz2",
-            },
-            "ontap": {"storage_ip": "10.0.1.20", "svm_name": "vs0"},
-        }
-        env = {
-            "KVM_HOST_USER": "root",
-            "KVM_HOST_PASSWORD": "pw",
-            "CLOUD_DB_PASSWORD": "pw",
-            "CLOUD_DB_USER": "cloud",
-            "CLOUDSTACK_ADMIN_USER": "admin",
-            "CLOUDSTACK_ADMIN_PASSWORD": "pw",
-            "ONTAP_USER": "admin",
-            "ONTAP_PASSWORD": "pw",
-        }
-        with mock.patch.dict(os.environ, env, clear=False):
-            cfg = render_mod.build_config(vm)
-        self.assertEqual(
-            cfg["storagePool"]["templateCacheCapacitybytes"],
-            3 * 1024 * 1024 * 1024,
-        )
-
-
 class MarvinRunAndRunTestsConcurrencyTest(unittest.TestCase):
     def _write_executable(self, path: Path, content: str):
         path.write_text(content, encoding="utf-8")

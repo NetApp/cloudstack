@@ -38,13 +38,6 @@ from pathlib import Path
 
 import yaml
 
-# The template-cache suites read storagePool.templateCacheCapacitybytes. When it
-# is absent they request 50 GiB (DEFAULT_TEMPLATE_CACHE_CAPACITY_BYTES), which
-# exceeds ~24 GiB lab aggregates (especially when iSCSI and NFS3 run in parallel).
-# 3 GiB matches the size used by the other suites while still hosting the ~2.5 GiB
-# CentOS 5.5 template cache + thin clones.
-TEMPLATE_CACHE_CAPACITY_BYTES = 3 * 1024 * 1024 * 1024
-
 
 def required_env(name):
     value = os.environ.get(name)
@@ -159,9 +152,6 @@ def build_config(vm):
             "storagePoolScope": "CLUSTER",
             "storagePoolProvider": "NetApp ONTAP",
             "capacitybytes": None,
-            "templateCacheCapacitybytes": ontap.get(
-                "template_cache_capacitybytes", TEMPLATE_CACHE_CAPACITY_BYTES
-            ),
             "protocols": {
                 "iscsi": {
                     "enabled": True,
