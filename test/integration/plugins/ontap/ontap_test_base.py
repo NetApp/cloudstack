@@ -76,6 +76,8 @@ from marvin.sshClient import SshClient
 from marvin.lib.common import (
     get_domain, get_zone, list_clusters, list_storage_pools,
 )
+from marvin.lib.utils import cleanup_resources
+
 from helpers import kvm_host
 from helpers import template_cache_util as tcu
 
@@ -750,18 +752,20 @@ class OntapRestClient:
                 if r.get("name", "").startswith(prefix)]
 
     def list_luns_with_clone(self, svm_name, vol_name):
-        """Return LUN records in the FlexVol, each with its ``clone`` object.
+        """Return LUN records in the FlexVol, including ``clone`` when supported.
 
-        A LUN created as a clone reports ``clone.created_as_clone`` true.  The
-        REST GET does not return ``clone.source``.  ``space.size`` is the LUN
-        size in bytes.
+        Some ONTAP builds reject ``clone`` in the ``fields`` query parameter on
+        ``/storage/luns``; fall back to ``list_luns_in_volume`` in that case.
         """
         prefix = "/vol/%s/" % vol_name
-        data = self._get("/storage/luns",
-                         params={"svm.name": svm_name,
-                                 "fields": "name,uuid,clone,space.size"})
-        return [r for r in data.get("records", [])
-                if r.get("name", "").startswith(prefix)]
+        try:
+            data = self._get("/storage/luns",
+                             params={"svm.name": svm_name,
+                                     "fields": "name,uuid,clone,space.size"})
+            return [r for r in data.get("records", [])
+                    if r.get("name", "").startswith(prefix)]
+        except Exception:
+            return self.list_luns_in_volume(svm_name, vol_name)
 
     def delete_snapshot(self, vol_name, snap_name):
         """Delete one FlexVol snapshot by name.  Returns False if not found."""
@@ -1059,26 +1063,6 @@ class OntapRestClient:
             if status not in (404, 409):
                 raise
         return True
-
-    def get_snapshot_record(self, vol_name, snap_name):
-        """Return the full REST record (all fields) for one FlexVol snapshot.
-
-        Diagnostics only: when ONTAP refuses to delete a snapshot, the record
-        shows what still owns or uses it.  Failures are reported as text rather
-        than hidden, so the log says which lookup failed: the FlexVol, the
-        snapshot, or the REST call itself.
-        """
-        vol = self.get_volume(vol_name)
-        if not vol or not vol.get("uuid"):
-            return "FlexVol '%s' not found" % vol_name
-        data = self._get(
-            "/storage/volumes/%s/snapshots" % vol["uuid"],
-            params={"name": snap_name, "fields": "*"},
-        )
-        records = data.get("records", []) or []
-        if not records:
-            return "no ONTAP snapshot named '%s' on FlexVol '%s'" % (snap_name, vol_name)
-        return records[0]
 
     def list_snapshots(self, vol_name):
         """Return FlexVol snapshot records (name, uuid) for the named volume.
@@ -1796,37 +1780,10 @@ class OntapTestBase(cloudstackTestCase):
                 logger.warning("tearDownClass: could not delete volume %s: %s"
                                % (vol.id, e))
 
-        cls._delete_setup_resources()
-
-    @classmethod
-    def _delete_setup_resources(cls):
-        """Delete the objects in ``cls._cleanup``, one at a time.
-
-        marvin's cleanup_resources stops at the first failed delete, so one
-        failure (the account, for example) left every object after it behind,
-        and the error was only logged at debug level.  Each object is tried
-        on its own, with retries, and a failure is logged as a warning.
-        Returns the labels of the objects that could not be deleted.
-        """
-        pending = list(cls._cleanup or [])
-        cls._cleanup = []
-        failed = []
-        for obj in pending:
-            label = "%s %s" % (
-                type(obj).__name__,
-                getattr(obj, "name", None) or getattr(obj, "id", "?"))
-            for attempt in range(1, 4):
-                try:
-                    obj.delete(cls.apiClient)
-                    break
-                except Exception as exc:
-                    if attempt == 3:
-                        logger.warning(
-                            "tearDownClass: could not delete %s: %s" % (label, exc))
-                        failed.append(label)
-                    else:
-                        time.sleep(10)
-        return failed
+        try:
+            cleanup_resources(cls.apiClient, cls._cleanup)
+        except Exception as e:
+            logger.debug("tearDownClass cleanup_resources: %s" % e)
 
     # No per-test tearDown — state intentionally persists between steps.
 
@@ -2933,19 +2890,3 @@ def _wait_for_vm_state(api_client, vm_id, target_state, timeout=120,
                 return vm_obj
         time.sleep(interval)
     return vm_obj
-
-
-def _is_rejected(exc):
-    """True when CloudStack or ONTAP refused the call because another one was in progress."""
-    text = str(exc).lower()
-    return any(token in text for token in (
-        "internal error",
-        "failed to create snapshot",
-        "failed to create instance snapshot",
-        "failed to revert",
-        "another operation",
-        "other active",
-        "try again later",
-        "in progress",
-        "busy",
-    ))

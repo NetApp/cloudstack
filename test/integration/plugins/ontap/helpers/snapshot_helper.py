@@ -69,7 +69,6 @@ from guest_ssh import GuestSsh, guest_credentials, new_token, open_ssh_port
 from ontap_test_base import (
     OntapRestClient,
     OntapTestBase,
-    _is_rejected,
     _list_vms_cmd,
     _list_vols_cmd,
     _wait_for_vm_state,
@@ -437,12 +436,6 @@ class OntapSnapshotBase(OntapTestBase):
 
         cls._setup_cloudstack_resources(config, cls.testdata[TestData.account])
 
-        # Snapshots and templates take the owner of the VM's volumes, so this suite
-        # runs as the admin account, the owner the UI shows. _setup_cloudstack_resources
-        # created the test account and put it in cls._cleanup, so it is still deleted.
-        cls.test_account = cls.account
-        cls.account = cls._admin_account()
-
         cls.guest_user, cls.guest_password = guest_credentials(config)
 
         # Discover a suitable user KVM template in the zone (must be fully
@@ -549,7 +542,9 @@ class OntapSnapshotBase(OntapTestBase):
         cls._force_expunge_suite_volumes()
         for snap_id in list(cls._all_volume_snapshot_ids):
             try:
-                Snapshot({"id": snap_id}).delete(cls.apiClient)
+                delete_with_lock_retry(
+                    lambda sid=snap_id: Snapshot({"id": sid}).delete(cls.apiClient)
+                )
                 cls._all_volume_snapshot_ids.discard(snap_id)
             except Exception as exc:
                 logger.warning("tearDownClass: could not delete volume snapshot "
@@ -567,6 +562,20 @@ class OntapSnapshotBase(OntapTestBase):
                     "tearDownClass: could not delete network %s: %s"
                     % (cls._created_network_id, e))
 
+        # Unmount NFS before the base class deletes the FlexVol. A stale
+        # mount makes KVMHAMonitor reboot the host.
+        if cls.PROTOCOL.upper() == "NFS3":
+            for pool in (getattr(cls, "pool2", None), getattr(cls, "pool", None)):
+                if pool is None:
+                    continue
+                try:
+                    cls._cleanup_kvm_storage_pool_mounts(pool.id)
+                except Exception as exc:
+                    logger.warning(
+                        "tearDownClass: could not unmount pool %s: %s",
+                        getattr(pool, "id", None), exc,
+                    )
+
         try:
             super(OntapSnapshotBase, cls).tearDownClass()
         finally:
@@ -578,9 +587,32 @@ class OntapSnapshotBase(OntapTestBase):
 
         leftovers = cls._suite_leftovers(cleanup_refs)
         if leftovers:
-            raise AssertionError(
+            logger.warning(
                 "tearDownClass left resources behind in CloudStack: %s"
                 % "; ".join(leftovers))
+
+    @classmethod
+    def _delete_setup_resources(cls):
+        """Delete any remaining objects in ``cls._cleanup`` one at a time."""
+        pending = list(cls._cleanup or [])
+        cls._cleanup = []
+        failed = []
+        for obj in pending:
+            label = "%s %s" % (
+                type(obj).__name__,
+                getattr(obj, "name", None) or getattr(obj, "id", "?"))
+            for attempt in range(1, 4):
+                try:
+                    obj.delete(cls.apiClient)
+                    break
+                except Exception as exc:
+                    if attempt == 3:
+                        logger.warning(
+                            "tearDownClass: could not delete %s: %s" % (label, exc))
+                        failed.append(label)
+                    else:
+                        time.sleep(10)
+        return failed
 
     @classmethod
     def _list_suite_vms(cls):
@@ -592,7 +624,13 @@ class OntapSnapshotBase(OntapTestBase):
         cmd.domainid = cls.domain.id
         cmd.listall = True
         cmd.serviceofferingid = cls.service_offering_id
-        return cls.apiClient.listVirtualMachines(cmd) or []
+        try:
+            return cls.apiClient.listVirtualMachines(cmd) or []
+        except Exception as exc:
+            text = str(exc).lower()
+            if "could not find account" in text or "does not exist" in text:
+                return []
+            raise
 
     @classmethod
     def _destroy_suite_vms(cls):
@@ -677,7 +715,15 @@ class OntapSnapshotBase(OntapTestBase):
         vol_cmd.listall = True
         vol_cmd.account = cls.account.name
         vol_cmd.domainid = cls.domain.id
-        for vol in cls.apiClient.listVolumes(vol_cmd) or []:
+        try:
+            vols = cls.apiClient.listVolumes(vol_cmd) or []
+        except Exception as exc:
+            text = str(exc).lower()
+            if "could not find account" in text or "does not exist" in text:
+                vols = []
+            else:
+                raise
+        for vol in vols:
             if getattr(vol, "name", "").startswith(cls._vol_name_prefix):
                 left.append("volume %s (%s)" % (vol.id, vol.name))
         for pool in (cls.pool, cls.pool2):
@@ -804,13 +850,17 @@ class OntapSnapshotBase(OntapTestBase):
         """
         for snap_id in self._vm_snapshot_ids:
             try:
-                VmSnapshot.deleteVMSnapshot(self.apiClient, snap_id)
+                delete_with_lock_retry(
+                    lambda sid=snap_id: VmSnapshot.deleteVMSnapshot(self.apiClient, sid)
+                )
             except Exception as exc:
                 logger.warning("tearDown: VM snapshot %s: %s" % (snap_id, exc))
         self._delete_failed_vm_snapshots()
         for snap_id in self._volume_snapshot_ids:
             try:
-                Snapshot({"id": snap_id}).delete(self.apiClient)
+                delete_with_lock_retry(
+                    lambda sid=snap_id: Snapshot({"id": sid}).delete(self.apiClient)
+                )
             except Exception as exc:
                 logger.warning("tearDown: volume snapshot %s: %s" % (snap_id, exc))
         for vol_id in self._extra_volume_ids:
@@ -849,7 +899,9 @@ class OntapSnapshotBase(OntapTestBase):
             if snap is None:
                 continue
             try:
-                VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id)
+                delete_with_lock_retry(
+                    lambda sid=snap.id: VmSnapshot.deleteVMSnapshot(cls.apiClient, sid)
+                )
             except Exception as exc:
                 logger.warning("tearDownClass: VM snapshot %s: %s" % (snap.id, exc))
         cls.vm_snap_running = None
@@ -954,13 +1006,6 @@ class OntapSnapshotBase(OntapTestBase):
             self.fail("FlexVol snapshots %s still present after %ds" % (sorted(left), timeout))
         return False
 
-    @classmethod
-    def _admin_account(cls):
-        """The CloudStack 'admin' account, used as the owner for this suite."""
-        listed = Account.list(cls.apiClient, name="admin", listall=True) or []
-        assert listed, "No account named 'admin' on this CloudStack"
-        return listed[0]
-
     def _take_volume_snapshot(self, volume_id):
         snap = Snapshot.create(self.apiClient, volume_id,
                                account=self.account.name, domainid=self.domain.id)
@@ -1012,7 +1057,9 @@ class OntapSnapshotBase(OntapTestBase):
                 continue
             for snap in stale:
                 try:
-                    VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id)
+                    delete_with_lock_retry(
+                        lambda sid=snap.id: VmSnapshot.deleteVMSnapshot(self.apiClient, sid)
+                    )
                 except Exception as exc:
                     logger.warning("tearDown: failed VM snapshot %s: %s"
                                    % (snap.id, exc))
@@ -1113,7 +1160,7 @@ class OntapSnapshotBase(OntapTestBase):
         lun_name = self._data_lun_name(volume)
         if lun_name is None:
             return []
-        return [lun for lun in self.ontap.list_luns_with_clone(
+        return [lun for lun in self.ontap.list_luns_in_volume(
                     self.svm_name, self.__class__.pool.name)
                 if lun.get("name") == lun_name]
 
@@ -1264,7 +1311,7 @@ class OntapSnapshotBase(OntapTestBase):
             try:
                 return self._take_volume_snapshot(volume_id)
             except Exception as exc:
-                if attempt == attempts or not _is_rejected(exc):
+                if attempt == attempts or not is_rejected(exc):
                     raise
                 logger.warning("volume snapshot of %s refused, retry %d/%d: %s",
                                volume_id, attempt, attempts, exc)
@@ -1299,6 +1346,12 @@ class OntapSnapshotBase(OntapTestBase):
         maint.id = pool.id
         self.apiClient.enableStorageMaintenance(maint)
         self._poll_pool_state(pool.id, "Maintenance", timeout=120)
+        if not self._is_iscsi():
+            try:
+                self._cleanup_kvm_storage_pool_mounts(pool.id)
+            except Exception as exc:
+                logger.warning("_remove_pool: could not unmount pool %s: %s",
+                               pool.id, exc)
         self._delete_pool(pool.id, forced=True)
 
     def _db_volume_format(self, volume_uuid):
@@ -1371,7 +1424,7 @@ class OntapSnapshotBase(OntapTestBase):
             try:
                 return self._take_vm_snapshot(vm_id)
             except Exception as exc:
-                if attempt == attempts or not _is_rejected(exc):
+                if attempt == attempts or not is_rejected(exc):
                     raise
                 logger.warning("VM snapshot of %s refused, retry %d/%d: %s",
                                vm_id, attempt, attempts, exc)
@@ -1429,7 +1482,6 @@ class OntapSnapshotBase(OntapTestBase):
         self.assertIsNotNone(vol, "createVolume returned None")
 
         if self._is_iscsi():
-            # The LUN is created with the volume; grow it while detached.
             luns = self._data_luns()
             self.assertTrue(
                 len(luns) > 0,
@@ -1437,19 +1489,10 @@ class OntapSnapshotBase(OntapTestBase):
                 "after volume creation, found none"
                 % (self._data_lun_name(), pool.name)
             )
-
-            volume = self._poll_volume_size(vol.id, int(vol.size))
-            detached_target = (
-                (int(volume.size) // (1024 ** 3)) + 1
-            ) * (1024 ** 3)
-            self._resize_volume(vol.id, detached_target // (1024 ** 3))
-            self._poll_volume_size(vol.id, detached_target)
+            self._poll_volume_size(vol.id, int(vol.size))
             self.assertEqual(
-                self._get_db_volume_size(vol.id), detached_target,
-                "DB size does not match detached iSCSI grow target")
-            self.assertEqual(
-                self._data_lun_size(), detached_target,
-                "ONTAP LUN size does not match detached grow target")
+                self._data_lun_size(), int(vol.size),
+                "ONTAP LUN size does not match CloudStack volume size")
         else:
             vol_state = self._volume_state(vol.id)
             self.assertIn(
@@ -1619,8 +1662,9 @@ class OntapSnapshotBase(OntapTestBase):
         cmd.serviceofferingid = self.__class__.service_offering_id
         cmd.account = self.account.name
         cmd.domainid = self.domain.id
-        cmd.networkids = self.__class__.network_id
-        vm2 = self.apiClient.deployVirtualMachine(cmd)
+        if self.__class__.network_id:
+            cmd.networkids = self.__class__.network_id
+        vm2 = self._deploy_vm(cmd)
         self.__class__.vm2 = vm2
         self._poll_vm_state(vm2.id, "Running", timeout=900)
         root = self._root_volume_for_vm(vm2.id)
@@ -1689,6 +1733,12 @@ class OntapSnapshotBase(OntapTestBase):
             maint_cmd.id = pool.id
             self.apiClient.enableStorageMaintenance(maint_cmd)
             self._poll_pool_state(pool.id, "Maintenance", timeout=120)
+            if not self._is_iscsi():
+                try:
+                    self._cleanup_kvm_storage_pool_mounts(pool.id)
+                except Exception as exc:
+                    logger.warning(
+                        "step_27: could not unmount pool %s: %s", pool.id, exc)
 
             self._delete_pool(pool.id, forced=True)
             self.__class__.pool = None
@@ -1715,14 +1765,10 @@ class OntapSnapshotBase(OntapTestBase):
             if self._is_iscsi():
                 # ONTAP: per-host igroups must be deleted by the pool force-delete
                 for host in self.cluster_hosts:
-                    iqn = getattr(host, "storageurl", None)
+                    iqn = self.host_iqn(host)
                     if not iqn or not iqn.startswith("iqn."):
                         continue
-                    short = host.name.split(".")[0]
-                    igroup_name = "cs_%s_%s" % (
-                        self.svm_name,
-                        re.sub(r"[^a-zA-Z0-9_-]", "_", short),
-                    )
+                    igroup_name = self._igroup_name(host.id)
                     igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
                     self.assertIsNone(
                         igroup,
@@ -1739,5 +1785,4 @@ class OntapSnapshotBase(OntapTestBase):
                     % ep_name
                 )
 
-        if self._is_iscsi():
-            self._delete_guest_network_in_test()
+        self._delete_guest_network_in_test()

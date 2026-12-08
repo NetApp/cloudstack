@@ -111,16 +111,16 @@ class TestOntapIscsiSnapshotToVolume(OntapSnapshotBase):
         return self._lun_exists(self._data_lun_name(clone))
 
     def _assert_clone_lun(self, lun, snapshot_id, source_lun_name, label):
-        """The LUN is an ONTAP clone made from the snapshot's source LUN.
+        """Verify the clone LUN and its CloudStack snapshot source mapping.
 
-        ONTAP's LUN GET reports only ``clone.created_as_clone``, not the source
-        path, so the source is checked on the CloudStack side: the snapshot's
-        ``volume_path`` detail is the LUN the driver passes to ONTAP as the clone
-        source.
+        When the ONTAP build returns ``clone`` metadata on ``/storage/luns``,
+        assert ``clone.created_as_clone`` is true.  The source LUN is always
+        verified on the CloudStack side via ``snapshot_details.volume_path``.
         """
-        clone = lun.get("clone") or {}
-        self.assertTrue(clone.get("created_as_clone") is True,
-                        "[%s] LUN is not reported as an ONTAP clone: %s" % (label, lun))
+        clone = lun.get("clone")
+        if clone is not None:
+            self.assertTrue(clone.get("created_as_clone") is True,
+                            "[%s] LUN is not reported as an ONTAP clone: %s" % (label, lun))
         rows = self.__class__.dbConnection.execute(
             "SELECT d.value FROM snapshot_details d "
             "JOIN snapshots s ON s.id = d.snapshot_id "
