@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -2151,8 +2152,8 @@ public class UnifiedNASStrategyTest {
     @Test
     public void unsupportedAccessHooksReturnNothing() {
         assertNull(strategy.getAccessGroup(Map.of()));
-        assertNull(strategy.enableLogicalAccess(Map.of()));
-        assertNull(strategy.getLogicalAccess(Map.of()));
+        strategy.enableLogicalAccess(Map.of());
+        assertFalse(strategy.getLogicalAccess(Map.of()));
         strategy.disableLogicalAccess(Map.of());
     }
 
