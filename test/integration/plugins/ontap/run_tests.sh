@@ -86,6 +86,7 @@ MIGRATION_SUITES=(
     "Live VM with storage migration|live_storage|${ONTAP_DIR}/migration/test_01_live_vm_with_storage_migration.py"
     "Stopped VM storage migration|stopped_vm|${ONTAP_DIR}/migration/test_02_stopped_vm_storage_migration.py"
     "Volume migration|volume_migration|${ONTAP_DIR}/migration/test_03_volume_migration.py"
+    "Compute-only live migration|compute_only|${ONTAP_DIR}/migration/test_04_compute_only_migration.py"
 )
 
 record_results() {
@@ -240,7 +241,8 @@ should_run_tag() {
             ;;
         migration)
             [[ "$tag" == "setup_zone" || "$tag" == "live_storage" ||
-                "$tag" == "stopped_vm" || "$tag" == "volume_migration" ]]
+                "$tag" == "stopped_vm" || "$tag" == "volume_migration" ||
+                "$tag" == "compute_only" ]]
             ;;
         *)
             [[ "$FILTER" == "$tag" ]]
