@@ -524,7 +524,9 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             templatePoolRef.setTemplateSize(sizeInBytes);
         }
         if (created == null || created.getLun() == null) {
-            vmTemplatePoolDao.update(templatePoolRef.getId(), templatePoolRef);
+            if (sizeInBytes > 0) {
+                vmTemplatePoolDao.update(templatePoolRef.getId(), templatePoolRef);
+            }
             return templateInfo.getUuid();
         }
         Lun lun = created.getLun();
@@ -574,6 +576,9 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
                         templateId, templateSize, requestedSize, volumeInfo.getId());
                 if (templateSize > 0) {
                     cloned.setCurrentSize(templateSize);
+                } else {
+                    logger.info("cloneCloudStackVolumeFromTemplate: Template [{}] size is {} for volume [{}]; leaving current size unset",
+                            templateId, templateSize, volumeInfo.getId());
                 }
                 resizeClonedVolumeOrCleanup(storageStrategy, cloned, requestedSize,
                         "cloneCloudStackVolumeFromTemplate template [" + templateId + "] volume [" + volumeInfo.getId() + "]");

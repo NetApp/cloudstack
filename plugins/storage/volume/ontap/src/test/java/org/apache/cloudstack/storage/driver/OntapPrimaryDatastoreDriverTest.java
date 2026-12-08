@@ -79,6 +79,8 @@ import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -6092,6 +6094,31 @@ class OntapPrimaryDatastoreDriverTest {
             when(volumeInfo.getMaxIops()).thenReturn(max);
         }
 
+        /**
+         * An empty or null clone detail must take the blank-volume path. Asserting only that create
+         * succeeded would also pass when the detail was never read.
+         */
+        private void assertBlankIscsiVolume(String detailKey) {
+            when(sanStrategy.createCloudStackVolume(any())).thenReturn(createdLun("/vol/flexvol/data_volume", "lun-uuid"));
+
+            CreateCmdResult result = create(sanStrategy, volumeInfo);
+
+            assertTrue(result.isSuccess());
+            assertEquals("/vol/flexvol/data_volume", result.getPath());
+            verify(volumeDetailsDao).findDetail(VOLUME_ID, detailKey);
+            ArgumentCaptor<CloudStackVolume> request = ArgumentCaptor.forClass(CloudStackVolume.class);
+            verify(sanStrategy).createCloudStackVolume(request.capture());
+            Lun lun = request.getValue().getLun();
+            assertNull(lun.getClone());
+            assertNull(lun.getUuid());
+            assertEquals("svm1", lun.getSvm().getName());
+            assertEquals("/vol/flexvol/data_volume", lun.getName());
+            assertSame(volumeInfo, request.getValue().getVolumeInfo());
+            verify(sanStrategy, never()).cloneCloudStackVolume(any());
+            verify(volumeDetailsDao).addDetail(VOLUME_ID, OntapStorageConstants.LUN_DOT_UUID, "lun-uuid", false);
+            verify(volumeDetailsDao).addDetail(VOLUME_ID, OntapStorageConstants.LUN_DOT_NAME, "/vol/flexvol/data_volume", false);
+        }
+
         // ---------------------------------------------------------------- blank volume create
 
         @Test
@@ -6309,6 +6336,93 @@ class OntapPrimaryDatastoreDriverTest {
             verify(vmTemplatePoolDao).update(900L, templatePoolRef);
         }
 
+        @Test
+        void createTemplateCacheSkipsSizeWhenVirtualSizeIsUnknown() {
+            givenNfs();
+            when(templateInfo.getSize()).thenReturn(0L);
+            when(nasStrategy.createTemplateCache(any(), any(), anyMap(), anyLong())).thenReturn(new CloudStackVolume());
+
+            CreateCmdResult result = create(nasStrategy, templateInfo);
+
+            assertTrue(result.isSuccess());
+            assertEquals("template-uuid", result.getPath());
+            verify(nasStrategy).createTemplateCache(eq(storagePool), eq(templateInfo), eq(poolDetails), eq(0L));
+            verify(templatePoolRef, never()).setTemplateSize(anyLong());
+            verify(templatePoolRef, never()).setLocalDownloadPath(nullable(String.class));
+            verify(vmTemplatePoolDao, never()).update(anyLong(), any(VMTemplateStoragePoolVO.class));
+        }
+
+        @Test
+        void createIscsiTemplateCacheRecordsLunWithoutSizeWhenVirtualSizeIsUnknown() {
+            when(templateInfo.getSize()).thenReturn(0L);
+            when(sanStrategy.createTemplateCache(any(), any(), anyMap(), anyLong()))
+                    .thenReturn(createdLun("/vol/flexvol/cs_tmpl_31", "tmpl-lun-uuid"));
+
+            CreateCmdResult result = create(sanStrategy, templateInfo);
+
+            assertTrue(result.isSuccess());
+            assertEquals("/vol/flexvol/cs_tmpl_31", result.getPath());
+            verify(sanStrategy).createTemplateCache(eq(storagePool), eq(templateInfo), eq(poolDetails), eq(0L));
+            verify(templatePoolRef).setLocalDownloadPath("tmpl-lun-uuid");
+            verify(templatePoolRef, never()).setTemplateSize(anyLong());
+            verify(vmTemplatePoolDao).update(900L, templatePoolRef);
+        }
+
+        @Test
+        void createTemplateCacheRejectsPoolWithNoId() {
+            when(storagePool.getId()).thenReturn(0L);
+            when(sanStrategy.createTemplateCache(any(), any(), anyMap(), anyLong())).thenReturn(new CloudStackVolume());
+
+            CreateCmdResult result = create(sanStrategy, templateInfo);
+
+            assertFalse(result.isSuccess());
+            assertNull(result.getPath());
+            assertEquals("Cannot record template cache: storage pool is null or has no id", result.getResult());
+            verify(sanStrategy).createTemplateCache(eq(storagePool), eq(templateInfo), eq(poolDetails), eq(4096L));
+            verify(vmTemplatePoolDao, never()).findByPoolTemplate(anyLong(), anyLong(), any());
+            verify(vmTemplatePoolDao, never()).update(anyLong(), any());
+        }
+
+        @Test
+        void createTemplateCacheRejectsTemplateWithNoId() {
+            when(templateInfo.getId()).thenReturn(0L);
+            when(sanStrategy.createTemplateCache(any(), any(), anyMap(), anyLong())).thenReturn(new CloudStackVolume());
+
+            CreateCmdResult result = create(sanStrategy, templateInfo);
+
+            assertFalse(result.isSuccess());
+            assertNull(result.getPath());
+            assertEquals("Cannot record template cache: template info is null or has no id", result.getResult());
+            verify(sanStrategy).createTemplateCache(eq(storagePool), eq(templateInfo), eq(poolDetails), eq(4096L));
+            verify(vmTemplatePoolDao, never()).findByPoolTemplate(anyLong(), anyLong(), any());
+            verify(vmTemplatePoolDao, never()).update(anyLong(), any());
+        }
+
+        @Test
+        void createTemplateCacheRejectsNullPoolAndNullTemplate() throws Exception {
+            // createAsync already rejects a missing pool and a null object, so the null side of
+            // the recorder's checks is reached only by calling it directly.
+            Method record = OntapPrimaryDatastoreDriver.class.getDeclaredMethod(
+                    "recordTemplateCacheOnSpoolRef", StoragePoolVO.class, TemplateInfo.class,
+                    CloudStackVolume.class, long.class);
+            record.setAccessible(true);
+
+            InvocationTargetException poolFailure = assertThrows(InvocationTargetException.class,
+                    () -> record.invoke(driver, null, templateInfo, new CloudStackVolume(), 4096L));
+            assertEquals(CloudRuntimeException.class, poolFailure.getCause().getClass());
+            assertEquals("Cannot record template cache: storage pool is null or has no id",
+                    poolFailure.getCause().getMessage());
+
+            InvocationTargetException templateFailure = assertThrows(InvocationTargetException.class,
+                    () -> record.invoke(driver, storagePool, null, new CloudStackVolume(), 4096L));
+            assertEquals(CloudRuntimeException.class, templateFailure.getCause().getClass());
+            assertEquals("Cannot record template cache: template info is null or has no id",
+                    templateFailure.getCause().getMessage());
+
+            verify(vmTemplatePoolDao, never()).findByPoolTemplate(anyLong(), anyLong(), any());
+            verify(vmTemplatePoolDao, never()).update(anyLong(), any());
+        }
+
         // ---------------------------------------------------------------- required template size
 
         private void givenSpoolRef(ObjectInDataStoreStateMachine.State state, String lunUuid, String installPath) {
@@ -6375,6 +6489,71 @@ class OntapPrimaryDatastoreDriverTest {
 
             verify(sanStrategy).resizeCloudStackVolume(cloned, ONE_GB);
             assertEquals(ONE_GB - 1, cloned.getCurrentSize());
+        }
+
+        @Test
+        void cloneFromTemplateGrowsWithoutCurrentSizeWhenCachedTemplateSizeIsUnknown() {
+            CloudStackVolume cloned = createdLun("/vol/flexvol/data_volume", "clone-uuid");
+            givenCloneOfTemplate("tmpl-lun-uuid", null, 0L);
+            when(sanStrategy.cloneCloudStackVolume(any())).thenReturn(cloned);
+            doAnswer(invocation -> {
+                CloudStackVolume resizing = invocation.getArgument(0);
+                assertSame(cloned, resizing);
+                assertNull(resizing.getCurrentSize());
+                assertEquals(ONE_GB, (long) invocation.getArgument(1));
+                return null;
+            }).when(sanStrategy).resizeCloudStackVolume(any(), anyLong());
+
+            CreateCmdResult result = create(sanStrategy, volumeInfo);
+
+            assertTrue(result.isSuccess());
+            assertEquals("/vol/flexvol/data_volume", result.getPath());
+            verify(templatePoolRef).getTemplateSize();
+            verify(sanStrategy).resizeCloudStackVolume(cloned, ONE_GB);
+            assertNull(cloned.getCurrentSize());
+            verify(volumeDetailsDao).addDetail(VOLUME_ID, OntapStorageConstants.LUN_DOT_UUID, "clone-uuid", false);
+        }
+
+        @Test
+        void cloneFromTemplateReportsResizeFailureWhenOrphanDeleteFails() {
+            CloudStackVolume cloned = createdLun("/vol/flexvol/data_volume", "clone-uuid");
+            givenCloneOfTemplate("tmpl-lun-uuid", null, ONE_GB - 1);
+            when(sanStrategy.cloneCloudStackVolume(any())).thenReturn(cloned);
+            doAnswer(invocation -> {
+                CloudStackVolume resizing = invocation.getArgument(0);
+                assertSame(cloned, resizing);
+                assertEquals(ONE_GB - 1, resizing.getCurrentSize());
+                assertEquals(ONE_GB, (long) invocation.getArgument(1));
+                throw new CloudRuntimeException("resize failed");
+            }).when(sanStrategy).resizeCloudStackVolume(any(), anyLong());
+            doThrow(new CloudRuntimeException("delete failed"))
+                    .when(sanStrategy).deleteCloudStackVolume(cloned);
+
+            CreateCmdResult result = create(sanStrategy, volumeInfo);
+
+            assertFalse(result.isSuccess());
+            assertNull(result.getPath());
+            assertEquals("resize failed", result.getResult());
+            assertEquals(ONE_GB - 1, cloned.getCurrentSize());
+            verify(sanStrategy).resizeCloudStackVolume(cloned, ONE_GB);
+            verify(sanStrategy).deleteCloudStackVolume(cloned);
+            verify(volumeDao, never()).update(anyLong(), any());
+            verify(volumeDetailsDao, never()).addDetail(eq(VOLUME_ID), eq(OntapStorageConstants.LUN_DOT_UUID),
+                    anyString(), anyBoolean());
+        }
+
+        @Test
+        void emptyCloneOfTemplateDetailCreatesABlankVolume() {
+            volumeDetail(OntapStorageConstants.CLONE_OF_TEMPLATE, "");
+
+            assertBlankIscsiVolume(OntapStorageConstants.CLONE_OF_TEMPLATE);
+        }
+
+        @Test
+        void nullCloneOfTemplateDetailCreatesABlankVolume() {
+            volumeDetail(OntapStorageConstants.CLONE_OF_TEMPLATE, null);
+
+            assertBlankIscsiVolume(OntapStorageConstants.CLONE_OF_TEMPLATE);
         }
 
         @Test
@@ -6497,6 +6676,35 @@ class OntapPrimaryDatastoreDriverTest {
             assertTrue(create(sanStrategy, volumeInfo).isSuccess());
             verify(sanStrategy).resizeCloudStackVolume(cloned, ONE_GB);
             assertEquals(ONE_GB - 1, cloned.getCurrentSize());
+        }
+
+        @Test
+        void emptyCloneOfSnapshotDetailCreatesABlankVolume() {
+            volumeDetail(OntapStorageConstants.CLONE_OF_SNAPSHOT, "");
+
+            assertBlankIscsiVolume(OntapStorageConstants.CLONE_OF_SNAPSHOT);
+        }
+
+        @Test
+        void nullCloneOfSnapshotDetailCreatesABlankVolume() {
+            volumeDetail(OntapStorageConstants.CLONE_OF_SNAPSHOT, null);
+
+            assertBlankIscsiVolume(OntapStorageConstants.CLONE_OF_SNAPSHOT);
+        }
+
+        @Test
+        void cloneFromSnapshotRejectsAnEmptySnapshotName() {
+            givenCloneOfSnapshot("ISCSI", "/vol/flexvol/lun1", ONE_GB);
+            snapshotDetail(OntapStorageConstants.ONTAP_SNAP_NAME, "");
+
+            CreateCmdResult result = create(sanStrategy, volumeInfo);
+
+            assertFalse(result.isSuccess());
+            assertNull(result.getPath());
+            assertEquals("Missing snapshot_details [" + OntapStorageConstants.ONTAP_SNAP_NAME
+                    + "] for snapshot [" + SNAPSHOT_ID + "]; cannot create volume from snapshot", result.getResult());
+            verify(sanStrategy, never()).cloneCloudStackVolume(any());
+            verify(volumeDao, never()).update(anyLong(), any());
         }
 
         @Test
