@@ -18,33 +18,38 @@
 """
 Sequential workflow integration tests for NetApp ONTAP NFS3 primary storage pool.
 
-Tests are numbered test_01 ... test_21 and must run in that order.  test_01
-and test_02 are isolated create rejections.  test_04 reuses the FlexVol created
-by test_03.  test_20 and test_21 are isolated delete cases.
+Tests are numbered test_01 ... test_26 and must run in that order.  test_01
+and test_02, plus test_03 through test_07 (negative input rejections), are
+isolated create rejections.  test_09 reuses the FlexVol created by test_08.
+test_25 and test_26 are isolated delete cases.
 
 Workflow:
   01  Reject create when no online assigned aggregate has enough free space
   02  Reject create when capacitybytes has invalid values
-  03  Create primary storage pool
-  04  Reject create when a FlexVol of that name already exists on ONTAP
-  05  Increase storage pool capacity to the maximum supported size
-  06  Reject a grow beyond the maximum supported size
-  07  Safely shrink storage pool capacity
-  08  Disable storage pool
-  09  Grow and shrink the pool while it is disabled
-  10  Enable storage pool
-  11  Enter maintenance mode
-  12  Grow and shrink the pool while it is in maintenance mode
-  13  Cancel maintenance mode
-  14  Delete the storage pool
-  15  Create fresh pool and allocate a CloudStack volume
-  16  Deploy a VM and attach the ONTAP volume to it
-  17  Reject shrink below the ONTAP used capacity of the attached volume
-  18  Grow and shrink the pool while the VM holds the volume
-  19  Detach/destroy the VM, delete volume, then force-delete the pool
-  20  Delete an empty pool whose FlexVol was deleted directly on ONTAP
-  21  Delete an empty pool whose NFS export policy was deleted on ONTAP
-
+  03  Reject create when managed=false
+  04  Reject create on a non-KVM cluster
+  05  Reject create when a required URL detail key is missing or an unknown key is supplied
+  06  Reject create when each required URL detail key is empty/whitespace
+  07  Reject create with an invalid protocol value
+  08  Create primary storage pool
+  09  Reject create when a FlexVol of that name already exists on ONTAP
+  10  Increase storage pool capacity to the maximum supported size
+  11  Reject a grow beyond the maximum supported size
+  12  Safely shrink storage pool capacity
+  13  Disable storage pool
+  14  Grow and shrink the pool while it is disabled
+  15  Enable storage pool
+  16  Enter maintenance mode
+  17  Grow and shrink the pool while it is in maintenance mode
+  18  Cancel maintenance mode
+  19  Delete the storage pool
+  20  Create fresh pool and allocate a CloudStack volume
+  21  Deploy a VM and attach the ONTAP volume to it
+  22  Reject shrink below the ONTAP used capacity of the attached volume
+  23  Grow and shrink the pool while the VM holds the volume
+  24  Detach/destroy the VM, delete volume, then force-delete the pool
+  25  Delete an empty pool whose FlexVol was deleted directly on ONTAP
+  26  Delete an empty pool whose NFS export policy was deleted on ONTAP
 Prerequisites:
   - CloudStack management server with the NetApp ONTAP plugin deployed
   - KVM cluster registered in CloudStack
@@ -56,8 +61,8 @@ Running:
       --marvin-config=test/integration/plugins/ontap/ontap.cfg \\
       test/integration/plugins/ontap/nfs3/pool/test_pool_lifecycle.py -v
 
-Note: Tests 03-19 share class-level state (sequential).  test_04 reuses the
-FlexVol created by test_03.  Running a single test with -m "test_NN" will
+Note: Tests 08-24 share class-level state (sequential).  test_09 reuses the
+FlexVol created by test_08.  Running a single test with -m "test_NN" will
 invoke setUpClass but the guard assertion will fail immediately if earlier
 steps have not yet run.  Always run the full suite.
 """
@@ -81,8 +86,11 @@ from marvin.lib.base import StoragePool
 from marvin.lib.common import list_storage_pools
 
 from ontap_test_base import (
-    OntapRestClient, OntapTestBase, _parse_pool_details, get_datacenter_config,
-    _wait_for_vm_state, log_progress, run_invalid_capacitybytes_rejections,
+    OntapRestClient, OntapTestBase, REQUIRED_ONTAP_DETAIL_KEYS,
+    _parse_pool_details, _wait_for_vm_state, assert_pool_input_rejected,
+    delete_non_kvm_cluster, get_datacenter_config,
+    get_or_create_non_kvm_cluster, log_progress,
+    run_invalid_capacitybytes_rejections,
 )
 
 logger = logging.getLogger("TestOntapNFS3Workflow")
@@ -691,11 +699,152 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         )
 
     # ------------------------------------------------------------------
-    # Step 03 - create primary storage pool
+    # Steps 03-07 - reject invalid pool inputs
+    # ------------------------------------------------------------------
+
+    def _cleanup_rejected_pool(self, pool, pool_name):
+        self._cleanup_throwaway_pool(
+            pool,
+            flexvol_name=pool_name,
+            ep_name="cs-%s-%s" % (self.svm_name, pool_name),
+        )
+
+    def _base_pool_details(self):
+        return dict(self.testdata[TestData.primaryStorage]["details"])
+
+    def _create_pool_with_overrides(self, pool_name, capacitybytes=None,
+                                    managed=True, cluster_id=None,
+                                    pod_id=None, hypervisor="KVM",
+                                    details=None):
+        """Build createStoragePool with custom overrides for negative tests."""
+        ps = self.testdata[TestData.primaryStorage]
+        storage_ip = self.testdata[TestData.ontap][TestData.DETAIL_STORAGE_IP]
+        cmd = createStoragePoolAPI.createStoragePoolCmd()
+        cmd.name = pool_name
+        cmd.url = "nfs://%s/ontap" % storage_ip
+        cmd.zoneid = self.zone.id
+        cmd.clusterid = cluster_id if cluster_id is not None else self.cluster.id
+        cmd.podid = pod_id if pod_id is not None else self.cluster.podid
+        cmd.scope = ps[TestData.scope]
+        cmd.provider = ps[TestData.provider]
+        cmd.tags = ps[TestData.tags]
+        cmd.capacitybytes = (
+            capacitybytes if capacitybytes is not None else ps["capacitybytes"]
+        )
+        cmd.hypervisor = hypervisor
+        cmd.managed = managed
+        pool_details = ps["details"] if details is None else details
+        for count, (key, value) in enumerate(pool_details.items(), start=1):
+            setattr(cmd, "details[{}].{}".format(count, key), value)
+        response = self.apiClient.createStoragePool(cmd)
+        return StoragePool(response.__dict__)
+
+    @attr(tags=["nfs3_workflow"], required_hardware=True)
+    def test_03_reject_managed_false(self):
+        """Reject pool creation when managed=false."""
+        assert_pool_input_rejected(
+            self,
+            "managed false",
+            lambda name: self._create_pool_with_overrides(
+                pool_name=name, managed=False
+            ),
+            self._cleanup_rejected_pool,
+            (("ONTAP primary storage must be managed",),),
+            logger,
+        )
+
+    @attr(tags=["nfs3_workflow"], required_hardware=True)
+    def test_04_reject_non_kvm_cluster(self):
+        """Reject pool creation on a non-KVM cluster."""
+        cluster, created = get_or_create_non_kvm_cluster(self, logger)
+        try:
+            assert_pool_input_rejected(
+                self,
+                "non-kvm cluster",
+                lambda name: self._create_pool_with_overrides(
+                    pool_name=name,
+                    cluster_id=cluster.id,
+                    pod_id=cluster.podid,
+                    hypervisor=getattr(cluster, "hypervisortype", "XenServer"),
+                ),
+                self._cleanup_rejected_pool,
+                (("supported only for KVM hypervisor",),),
+                logger,
+            )
+        finally:
+            if created:
+                delete_non_kvm_cluster(self, cluster, logger)
+
+    @attr(tags=["nfs3_workflow"], required_hardware=True)
+    def test_05_reject_invalid_url_detail_keys(self):
+        """Reject pool creation when a required URL detail key is omitted or an unknown key is supplied."""
+        for key in REQUIRED_ONTAP_DETAIL_KEYS:
+            details = self._base_pool_details()
+            del details[key]
+            assert_pool_input_rejected(
+                self,
+                "missing %s" % key,
+                lambda name, d=details: self._create_pool_with_overrides(
+                    pool_name=name, details=d
+                ),
+                self._cleanup_rejected_pool,
+                (("missing detail", key),),
+                logger,
+            )
+
+        details = self._base_pool_details()
+        details["extra_key"] = "bar"
+        assert_pool_input_rejected(
+            self,
+            "unknown key",
+            lambda name: self._create_pool_with_overrides(
+                pool_name=name, details=details
+            ),
+            self._cleanup_rejected_pool,
+            (("Unexpected ONTAP detail key in URL: extra_key",),),
+            logger,
+        )
+
+    @attr(tags=["nfs3_workflow"], required_hardware=True)
+    def test_06_reject_empty_url_detail_keys(self):
+        """Reject pool creation when required URL detail keys are empty/whitespace."""
+        for key in REQUIRED_ONTAP_DETAIL_KEYS:
+            for label, val in (("whitespace", "   "), ("empty", "")):
+                details = self._base_pool_details()
+                details[key] = val
+                assert_pool_input_rejected(
+                    self,
+                    "%s %s" % (label, key),
+                    lambda name, d=details: self._create_pool_with_overrides(
+                        pool_name=name, details=d
+                    ),
+                    self._cleanup_rejected_pool,
+                    (("empty detail", key), ("missing detail", key)),
+                    logger,
+                )
+
+    @attr(tags=["nfs3_workflow"], required_hardware=True)
+    def test_07_reject_invalid_protocol(self):
+        """Reject pool creation when protocol=INVALID, leaving no FlexVol."""
+        details = self._base_pool_details()
+        details["protocol"] = "INVALID"
+        assert_pool_input_rejected(
+            self,
+            "bad proto",
+            lambda name: self._create_pool_with_overrides(
+                pool_name=name, details=details
+            ),
+            self._cleanup_rejected_pool,
+            None,
+            logger,
+        )
+
+    # ------------------------------------------------------------------
+    # Step 08 - create primary storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_03_create_primary_storage_pool(self):
+    def test_08_create_primary_storage_pool(self):
         """
         Create an NFS3 primary storage pool and verify:
           - CloudStack state is Up, type is NetworkFilesystem
@@ -753,33 +902,33 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 04 - reject create when flexvol name exists
+    # Step 09 - reject create when flexvol name exists
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_04_reject_create_when_flexvol_name_exists(self):
+    def test_09_reject_create_when_flexvol_name_exists(self):
         """
-        The pool from test_03 already has a FlexVol of that name on ONTAP.
+        The pool from test_08 already has a FlexVol of that name on ONTAP.
         A second createStoragePool with the same name must be rejected, and
         the existing pool, FlexVol, and export policy must be left untouched.
 
         Verifies:
           - createStoragePool raises CloudstackAPIException
-          - CloudStack still lists only the pool from test_03
+          - CloudStack still lists only the pool from test_08
           - the existing ONTAP FlexVol is still online
           - the existing export policy is still present
         """
         pool = self.__class__.pool
-        self.assertIsNotNone(pool, "Pool absent — test_03 must pass first")
+        self.assertIsNotNone(pool, "Pool absent — test_08 must pass first")
         pool_name = pool.name
         self.assertIsNotNone(
             self.ontap.get_volume(pool_name),
-            "ONTAP FlexVol '%s' from test_03 is missing" % pool_name,
+            "ONTAP FlexVol '%s' from test_08 is missing" % pool_name,
         )
         ep_name = self.__class__.pool_ep_name
         self.assertIsNotNone(
             self.ontap.get_export_policy(ep_name),
-            "Export policy '%s' from test_03 is missing" % ep_name,
+            "Export policy '%s' from test_08 is missing" % ep_name,
         )
         log_progress(
             logger, "info",
@@ -816,14 +965,14 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
             self._warn_if_duplicate_pool(duplicate, pool)
 
     # ------------------------------------------------------------------
-    # Step 05 - grow storage pool
+    # Step 10 - grow storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_05_grow_storage_pool(self):
+    def test_10_grow_storage_pool(self):
         """Grow the original pool to 300 TiB and verify CloudStack and ONTAP converge."""
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent — test_03 must pass first"
+            self.__class__.pool, "Pool absent — test_08 must pass first"
         )
         pool = self.__class__.pool
         listed = list_storage_pools(self.apiClient, id=pool.id)
@@ -868,14 +1017,14 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 06 - reject grow above max size
+    # Step 11 - reject grow above max size
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_06_reject_grow_above_max_size(self):
+    def test_11_reject_grow_above_max_size(self):
         """
         Request a capacity above the 300 TiB ONTAP FlexVol maximum and verify
-        it is refused, leaving the pool at the size test_05 grew it to.
+        it is refused, leaving the pool at the size test_10 grew it to.
         ONTAP reports this as an autosize-maximum violation rather than an
         oversized-volume error.
         Verifies:
@@ -887,7 +1036,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - ONTAP: export policy is untouched
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_05 must pass first"
+            self.__class__.pool, "Pool absent - test_10 must pass first"
         )
         pool = self.__class__.pool
 
@@ -896,7 +1045,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         self.assertEqual(
             int(getattr(listed[0], "capacitybytes", 0) or 0),
             TestData.ONTAP_MAX_VOLUME_SIZE,
-            "Pool should sit at the 300 TiB maximum - test_05 must pass first"
+            "Pool should sit at the 300 TiB maximum - test_10 must pass first"
         )
 
         # Overshoot by only 1 GiB: at 0.0003% of the limit this probes the
@@ -941,18 +1090,18 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 07 - shrink storage pool
+    # Step 12 - shrink storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_07_shrink_storage_pool(self):
+    def test_12_shrink_storage_pool(self):
         """Shrink the original pool back to its initial safe capacity."""
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent — test_05 must pass first"
+            self.__class__.pool, "Pool absent — test_10 must pass first"
         )
         target_size = self.__class__.resize_original_size
         self.assertIsNotNone(
-            target_size, "Original size absent — test_05 must pass first"
+            target_size, "Original size absent — test_10 must pass first"
         )
         pool = self.__class__.pool
 
@@ -980,17 +1129,17 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 08 - disable storage pool
+    # Step 13 - disable storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_08_disable_storage_pool(self):
+    def test_13_disable_storage_pool(self):
         """
         Disable the pool and verify:
           - CloudStack reports Disabled
           - ONTAP: FlexVol is still online and export policy unchanged
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_08 must pass first")
 
         cmd = updateStoragePoolAPI.updateStoragePoolCmd()
         cmd.id = self.__class__.pool.id
@@ -1017,11 +1166,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 09 - grow and shrink storage pool while disabled
+    # Step 14 - grow and shrink storage pool while disabled
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_09_grow_and_shrink_storage_pool_while_disabled(self):
+    def test_14_grow_and_shrink_storage_pool_while_disabled(self):
         """
         Grow and shrink the disabled pool and verify:
           - Both capacity updates are accepted
@@ -1031,14 +1180,14 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - The FlexVol remains online and the export policy is unchanged
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_03 must pass first"
+            self.__class__.pool, "Pool absent - test_08 must pass first"
         )
         pool = self.__class__.pool
         listed = list_storage_pools(self.apiClient, id=pool.id)
         self.assertTrue(listed, "Pool missing before disabled resize")
         self.assertEqual(
             listed[0].state, "Disabled",
-            "Pool must be Disabled - test_08 must pass first, got '%s'"
+            "Pool must be Disabled - test_13 must pass first, got '%s'"
             % listed[0].state,
         )
         ontap_vol = self.ontap.get_volume(pool.name)
@@ -1089,17 +1238,17 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 10 - enable storage pool
+    # Step 15 - enable storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_10_enable_storage_pool(self):
+    def test_15_enable_storage_pool(self):
         """
         Re-enable the pool and verify:
           - CloudStack reports Up
           - ONTAP: FlexVol is still online and export policy unchanged
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_08 must pass first")
 
         cmd = updateStoragePoolAPI.updateStoragePoolCmd()
         cmd.id = self.__class__.pool.id
@@ -1126,18 +1275,18 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 11 - enter maintenance mode
+    # Step 16 - enter maintenance mode
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_11_enter_maintenance_mode(self):
+    def test_16_enter_maintenance_mode(self):
         """
         Put the pool into maintenance mode and verify:
           - CloudStack reports Maintenance
           - ONTAP: FlexVol is still online and export policy unchanged
             (maintenance is a CS-only state change)
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_08 must pass first")
 
         result = self._enter_maintenance(self.__class__.pool.id)
         self.assertEqual(result.state, "Maintenance")
@@ -1159,11 +1308,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 12 - grow and shrink storage pool in maintenance
+    # Step 17 - grow and shrink storage pool in maintenance
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_12_grow_and_shrink_storage_pool_in_maintenance(self):
+    def test_17_grow_and_shrink_storage_pool_in_maintenance(self):
         """
         Grow and shrink the pool while it is in maintenance mode and verify:
           - Both capacity updates are accepted
@@ -1172,7 +1321,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - The FlexVol remains online and the export policy is unchanged
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_03 must pass first"
+            self.__class__.pool, "Pool absent - test_08 must pass first"
         )
         pool = self.__class__.pool
 
@@ -1180,7 +1329,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         self.assertTrue(listed, "Pool missing before maintenance resize")
         self.assertEqual(
             listed[0].state, "Maintenance",
-            "Pool must be in Maintenance - test_11 must pass first, got '%s'"
+            "Pool must be in Maintenance - test_16 must pass first, got '%s'"
             % listed[0].state,
         )
 
@@ -1226,11 +1375,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 13 - cancel maintenance mode
+    # Step 18 - cancel maintenance mode
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_13_cancel_maintenance_mode(self):
+    def test_18_cancel_maintenance_mode(self):
         """
         Cancel maintenance mode and verify the pool returns to Up.
 
@@ -1240,7 +1389,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - ONTAP: NFS export policy still present
         """
         self.assertIsNotNone(self.__class__.pool,
-                             "Pool absent — test_03 must pass first")
+                             "Pool absent — test_08 must pass first")
 
         result = self._exit_maintenance(self.__class__.pool.id)
         self.assertEqual(
@@ -1271,11 +1420,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 14 - delete pool from maintenance
+    # Step 19 - delete pool from maintenance
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_14_delete_pool_from_maintenance(self):
+    def test_19_delete_pool_from_maintenance(self):
         """
         Enter maintenance mode then delete the storage pool.
 
@@ -1284,12 +1433,12 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - ONTAP: FlexVol is deleted
           - ONTAP: NFS export policy is deleted
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent — test_08 must pass first")
         pool = self.__class__.pool
         pool_name = pool.name
         ep_name = self.__class__.pool_ep_name
 
-        # Pool is Up after test_13 succeeded; must enter Maintenance before deletion.
+        # Pool is Up after test_18 succeeded; must enter Maintenance before deletion.
         self._enter_maintenance(pool.id)
 
         self._delete_pool(pool.id)
@@ -1321,11 +1470,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 15 - create volume on pool
+    # Step 20 - create volume on pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_15_create_volume_on_pool(self):
+    def test_20_create_volume_on_pool(self):
         """
         Create a new NFS3 pool and allocate a CloudStack data volume.
         For NFS3, createAsync is a no-op on ONTAP (volume is a CloudStack record
@@ -1340,7 +1489,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         self.__class__.pool = pool
         log_progress(
             logger, "info",
-            "test_15: created storage pool name='%s' id=%s state=%s",
+            "test_20: created storage pool name='%s' id=%s state=%s",
             pool.name, pool.id, pool.state,
         )
 
@@ -1357,7 +1506,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         self.assertIsNotNone(vol, "createVolume returned None")
         log_progress(
             logger, "info",
-            "test_15: created CloudStack volume name='%s' id=%s state=%s "
+            "test_20: created CloudStack volume name='%s' id=%s state=%s "
             "on pool='%s' (id=%s) account='%s' domain='%s' — "
             "switch to this account in the UI to see the volume",
             getattr(vol, "name", "?"), getattr(vol, "id", "?"),
@@ -1388,13 +1537,13 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 16 - create vm and attach volume
+    # Step 21 - create vm and attach volume
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_16_create_vm_and_attach_volume(self):
+    def test_21_create_vm_and_attach_volume(self):
         """
-        Deploy a VM and attach the ONTAP data volume from test_15 to it.
+        Deploy a VM and attach the ONTAP data volume from test_20 to it.
         Verifies:
           - VM reaches 'Running'
           - attachVolume sets the volume's virtualmachineid (on NFS3 shared
@@ -1406,10 +1555,10 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
             (NFS3 creates it lazily, during attach rather than createVolume)
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_15 must pass first"
+            self.__class__.pool, "Pool absent - test_20 must pass first"
         )
         self.assertIsNotNone(
-            self.__class__.volume, "Volume absent - test_15 must pass first"
+            self.__class__.volume, "Volume absent - test_20 must pass first"
         )
         if self.__class__.template_id is None:
             self.skipTest(
@@ -1503,17 +1652,17 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 17 - reject shrink below used capacity
+    # Step 22 - reject shrink below used capacity
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_17_reject_shrink_below_used_capacity(self):
+    def test_22_reject_shrink_below_used_capacity(self):
         """
         Attempt to shrink the pool below ONTAP used space and verify the
         request is rejected while the volume, pool capacity, and NFS export
         policy remain unchanged.
 
-        Runs after test_16, so the FlexVol holds the data file of a volume
+        Runs after test_21, so the FlexVol holds the data file of a volume
         attached to a running VM.  That file is thin, though, and in practice
         leaves used space under the 20 MiB FlexVol floor, so incompressible
         data is written through the ONTAP files API to get above it and
@@ -1521,10 +1670,10 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         space is already high enough on its own.
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent — test_16 must pass first"
+            self.__class__.pool, "Pool absent — test_21 must pass first"
         )
         self.assertIsNotNone(
-            self.__class__.volume, "Volume absent — test_16 must pass first"
+            self.__class__.volume, "Volume absent — test_21 must pass first"
         )
         pool = self.__class__.pool
         self.assertIsNotNone(
@@ -1535,7 +1684,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         export_policy_name = self.__class__.pool_ep_name
         self.assertIsNotNone(
             export_policy_name,
-            "Export policy name was not recorded by test_15",
+            "Export policy name was not recorded by test_20",
         )
         export_policy_before = self.ontap.get_export_policy(
             export_policy_name
@@ -1602,14 +1751,14 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 18 - grow and shrink pool with vm attached
+    # Step 23 - grow and shrink pool with vm attached
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_18_grow_and_shrink_pool_with_vm_attached(self):
+    def test_23_grow_and_shrink_pool_with_vm_attached(self):
         """
         Grow the pool and shrink it straight back while the volume is
-        attached to the running VM from test_16, so resize is exercised
+        attached to the running VM from test_21, so resize is exercised
         against a pool that is genuinely in use rather than an idle one.
         Verifies:
           - grow: CloudStack and ONTAP both reach the requested size
@@ -1619,14 +1768,14 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - ONTAP: export policy still covers every cluster host IP
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_15 must pass first"
+            self.__class__.pool, "Pool absent - test_20 must pass first"
         )
         self.assertIsNotNone(
-            self.__class__.volume, "Volume absent - test_15 must pass first"
+            self.__class__.volume, "Volume absent - test_20 must pass first"
         )
         if self.__class__.vm is None:
             self.skipTest(
-                "No VM was deployed (test_16 skipped) - nothing to resize "
+                "No VM was deployed (test_21 skipped) - nothing to resize "
                 "a pool underneath"
             )
 
@@ -1693,13 +1842,13 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 19 - delete volume and pool
+    # Step 24 - delete volume and pool
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_19_delete_volume_and_pool(self):
+    def test_24_delete_volume_and_pool(self):
         """
-        Detach the volume and destroy the VM from test_16, then delete the
+        Detach the volume and destroy the VM from test_21, then delete the
         volume, enter maintenance, and force-delete the pool.
         Verifies:
           - deleteVolume completes (or expected NFS3 libvirt pool-not-found)
@@ -1708,11 +1857,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
           - ONTAP: FlexVol deleted
           - ONTAP: export policy deleted
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_15 must pass first")
-        self.assertIsNotNone(self.__class__.volume, "Volume absent - test_15 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_20 must pass first")
+        self.assertIsNotNone(self.__class__.volume, "Volume absent - test_20 must pass first")
 
-        # A volume still attached to a VM cannot be deleted, so unwind test_16
-        # first.  Both steps are no-ops when test_16 skipped.
+        # A volume still attached to a VM cannot be deleted, so unwind test_21
+        # first.  Both steps are no-ops when test_21 skipped.
         self._detach_volume_if_attached(self.__class__.volume.id)
         self.__class__._destroy_vm_if_present()
 
@@ -1736,7 +1885,7 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
         self.__class__.volume = None
         self.__class__.pool_ep_name = None
 
-        # Clean up pool from test_03-04 (left in Maintenance when test_08/06 skipped).
+        # Clean up pool from test_08-04 (left in Maintenance when test_13/06 skipped).
         pool2 = self.__class__.pool2
         if pool2 is not None:
             self._force_delete_pool_in_maintenance(
@@ -1746,11 +1895,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
             self.__class__.pool2_ep_name = None
 
     # ------------------------------------------------------------------
-    # Step 20 - delete pool with flexvol predeleted
+    # Step 25 - delete pool with flexvol predeleted
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_20_delete_pool_with_flexvol_predeleted(self):
+    def test_25_delete_pool_with_flexvol_predeleted(self):
         """
         Delete the backing FlexVol directly on ONTAP, then delete the empty
         pool through CloudStack.  Deletion must tolerate the missing volume
@@ -1801,11 +1950,11 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
             )
 
     # ------------------------------------------------------------------
-    # Step 21 - delete pool with export policy predeleted
+    # Step 26 - delete pool with export policy predeleted
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_workflow"], required_hardware=True)
-    def test_21_delete_pool_with_export_policy_predeleted(self):
+    def test_26_delete_pool_with_export_policy_predeleted(self):
         """
         Delete the NFS export policy directly on ONTAP, then delete the
         empty pool through CloudStack.  Deletion must tolerate the missing
@@ -1855,6 +2004,5 @@ class TestOntapNFS3PrimaryStorageWorkflow(OntapTestBase):
                 flexvol_name=pool.name,
                 ep_name=ep_name,
             )
-
 
     # ------------------------------------------------------------------
