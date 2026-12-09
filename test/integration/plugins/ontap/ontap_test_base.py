@@ -490,6 +490,24 @@ class OntapRestClient:
             )
         return igroup
 
+    def create_empty_igroup(self, svm_name, igroup_name):
+        """Create an ONTAP igroup with no initiators."""
+        self._post(
+            "/protocols/san/igroups",
+            json_body={
+                "svm": {"name": svm_name},
+                "name": igroup_name,
+                "os_type": "linux",
+                "protocol": "iscsi",
+            },
+        )
+        igroup = self.get_igroup(svm_name, igroup_name)
+        if igroup is None:
+            raise RuntimeError(
+                "ONTAP igroup '%s' absent right after creation" % igroup_name
+            )
+        return igroup
+
     def delete_igroup(self, svm_name, igroup_name):
         """Delete an ONTAP igroup by name; no-op when already absent."""
         igroup = self.get_igroup(svm_name, igroup_name)
@@ -499,6 +517,27 @@ class OntapRestClient:
         if not uuid:
             raise RuntimeError("ONTAP igroup '%s' has no UUID" % igroup_name)
         self._delete("/protocols/san/igroups/%s" % uuid)
+
+    def add_igroup_initiator(self, svm_name, igroup_name, initiator_iqn):
+        """Add one initiator IQN to an existing igroup."""
+        igroup = self.get_igroup(svm_name, igroup_name)
+        if igroup is None:
+            raise RuntimeError("ONTAP igroup '%s' not found" % igroup_name)
+        self._post(
+            "/protocols/san/igroups/%s/initiators" % igroup["uuid"],
+            json_body={"name": initiator_iqn},
+        )
+
+    def remove_igroup_initiator(self, svm_name, igroup_name, initiator_iqn):
+        """Remove one initiator IQN from an existing igroup."""
+        igroup = self.get_igroup(svm_name, igroup_name)
+        if igroup is None:
+            raise RuntimeError("ONTAP igroup '%s' not found" % igroup_name)
+        self._delete(
+            "/protocols/san/igroups/%s/initiators/%s"
+            % (igroup["uuid"], quote(initiator_iqn, safe="")),
+            params={"allow_delete_while_mapped": "true"},
+        )
 
     def create_lun_map(self, svm_name, lun_path, igroup_name):
         """Map an existing LUN to an existing igroup."""
@@ -1133,6 +1172,111 @@ def run_invalid_capacitybytes_rejections(test, create_pool, cleanup_pool, log):
         test.fail(
             "Invalid capacitybytes create was not rejected cleanly:\n%s"
             % "\n".join(failures)
+        )
+
+
+REQUIRED_ONTAP_DETAIL_KEYS = (
+    "username",
+    "password",
+    "svmName",
+    "protocol",
+    "storageIP",
+)
+
+
+def assert_pool_input_rejected(test, label, create_pool, cleanup_pool,
+                               expected_fragments, log):
+    """Assert createStoragePool rejects one invalid input and leaves no residue.
+
+    create_pool(pool_name) calls createStoragePool with the bad input.
+    cleanup_pool(pool, pool_name) removes any pool or FlexVol left behind.
+    expected_fragments is a tuple of fragment groups (any one group must match,
+    case-insensitively), or None to accept any CloudstackAPIException.
+    """
+    test._sweep_tracked_pool2()
+    pool_name = test._throwaway_pool_name(re.sub(r"\W", "", label)[:18])
+    created = None
+    error_text = None
+    try:
+        try:
+            created = create_pool(pool_name)
+            test.__class__.pool2 = created
+        except CloudstackAPIException as exc:
+            error_text = str(exc)
+        if created is not None:
+            test.fail(
+                "[%s] createStoragePool succeeded for '%s'; expected rejection"
+                % (label, pool_name)
+            )
+        log_progress(log, "info", "[%s] rejected as expected: %s",
+                     label, error_text)
+        if expected_fragments is not None:
+            test.assertTrue(
+                any(
+                    all(frag.lower() in error_text.lower() for frag in group)
+                    for group in expected_fragments
+                ),
+                "[%s] rejection message matched none of %s, got: %s"
+                % (label, expected_fragments, error_text),
+            )
+        test._assert_no_pool_named(pool_name)
+        test.assertIsNone(
+            test.ontap.get_volume(pool_name),
+            "[%s] ONTAP FlexVol '%s' exists after a rejected create"
+            % (label, pool_name),
+        )
+    finally:
+        cleanup_pool(created, pool_name)
+
+
+def get_or_create_non_kvm_cluster(test, log):
+    """Return (cluster, created_by_test) for a non-KVM cluster in the zone.
+
+    Reuses an existing non-KVM cluster when one exists; otherwise creates a
+    temporary CloudManaged XenServer cluster. Skips if neither is possible.
+    """
+    from marvin.cloudstackAPI import (
+        addCluster as addClusterAPI,
+        listClusters as listClustersAPI,
+    )
+    list_cmd = listClustersAPI.listClustersCmd()
+    list_cmd.zoneid = test.zone.id
+    for cluster in test.apiClient.listClusters(list_cmd) or []:
+        if getattr(cluster, "hypervisortype", None) != "KVM":
+            return cluster, False
+    add_cmd = addClusterAPI.addClusterCmd()
+    add_cmd.zoneid = test.zone.id
+    add_cmd.podid = test.cluster.podid
+    add_cmd.clustername = "OntapNonKvm%d" % random.randint(1000, 9999)
+    add_cmd.clustertype = "CloudManaged"
+    add_cmd.hypervisor = "XenServer"
+    try:
+        added = test.apiClient.addCluster(add_cmd)
+    except Exception as exc:
+        test.skipTest(
+            "NEG-02 needs a non-KVM cluster; none exists and addCluster "
+            "failed: %s" % exc
+        )
+    cluster = added[0] if isinstance(added, list) else added
+    log_progress(
+        log, "info",
+        "Created temporary non-KVM cluster '%s' (id=%s)",
+        cluster.name, cluster.id,
+    )
+    return cluster, True
+
+
+def delete_non_kvm_cluster(test, cluster, log):
+    """Best-effort delete of a temporary non-KVM cluster."""
+    from marvin.cloudstackAPI import deleteCluster as deleteClusterAPI
+    try:
+        cmd = deleteClusterAPI.deleteClusterCmd()
+        cmd.id = cluster.id
+        test.apiClient.deleteCluster(cmd)
+    except Exception as exc:
+        log.warning(
+            "cleanup: could not delete temporary cluster '%s': %s",
+            cluster.id, exc,
         )
 
 
