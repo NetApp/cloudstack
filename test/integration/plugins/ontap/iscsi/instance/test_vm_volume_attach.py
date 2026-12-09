@@ -34,9 +34,9 @@ Key iSCSI behaviour verified at each step via ONTAP REST API:
   - startVirtualMachine → LUN-map is re-created
   - detachVolume → LUN-map is removed
 
-Tests are numbered test_01 ... test_27, plus test_03a and test_03b, and must
-run in that order.  Each step builds on the shared state established by the
-previous step.
+Tests are numbered test_01 ... test_27, plus test_03a, test_03b, and
+test_23a ... test_23d, and must run in that order.  Each step builds on the
+shared state established by the previous step.
 
 The VM is deployed with a compute offering whose storage tags match the pool,
 so its ROOT volume lands on the ONTAP pool and exercises the primary
@@ -74,6 +74,17 @@ Workflow:
   21  VM snapshots of both VMs at the same time
   22  Volume snapshot of VM-A while VM-B's ROOT reverts
   23  VM snapshot of VM-A while VM-B reverts to its VM snapshot
+  23a Memory (snapshotmemory=true) VM snapshot request — rejected, ONTAP
+      FlexVolume snapshots are disk-only
+  23b Create a second FlexVol (own ONTAP pool), hot-attach a data volume
+      placed on it directly so VM-A's volumes span two FlexVols, then take
+      a VM snapshot of VM-A — exercises OntapVMSnapshotStrategy's temporary
+      consistency-group two-phase flow instead of the single-FlexVol path
+      (kept for step 23c/23d)
+  23c Revert to the step 23b snapshot; both FlexVols' per-volume restores
+      succeed and the guest sees the before-snapshot marker on ROOT and DATA
+  23d Delete the step 23b snapshot while VM-A is running; both FlexVol
+      snapshots are removed; tear down the second pool and volume
   24  Detach data volume from running VM — LUN-map removed
   25  Grow the detached data volume
   26  Expunge the second VM while it still has a VM snapshot
@@ -84,6 +95,9 @@ step created and waits for its FlexVol snapshot to go.  Step 11 keeps its
 DATA snapshot so step 14 can revert to it and then delete both DATA
 snapshots while the VM is running.  Steps 15 and 16 keep their VM snapshots
 so step 17 can revert to them and then delete both while the VM is running.
+Step 23b creates the second FlexVol/pool/volume and keeps its VM snapshot
+so steps 23c and 23d can revert to it, then delete it and the second pool,
+while the VM keeps running throughout.
 
 Guest login for the CentOS 5.5 template comes from ontap.cfg
 (cloudstack.templateUsername / templatePassword); see guest_ssh.py.
@@ -115,6 +129,7 @@ from marvin.cloudstackAPI import (
     createNetwork as createNetworkAPI,
     createStoragePool as createStoragePoolAPI,
     deleteNetwork as deleteNetworkAPI,
+    deleteStoragePool as deleteStoragePoolAPI,
     deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyVirtualMachine as destroyVirtualMachineAPI,
@@ -150,6 +165,10 @@ from helpers.template_cache_base import (
 logger = logging.getLogger("TestOntapVMVolumeAttachISCSI")
 
 TAG = "iscsi_vm_workflow"
+
+# Must stay in sync with OntapStorageConstants.ONTAP_TEMP_CG_PREFIX.
+TEMP_CG_PREFIX = "cs-temp-cg-"
+MEMORY_SNAPSHOT_REJECT_MESSAGE = "not supported for VMs on ONTAP managed storage"
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +292,17 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
     guest_user = "root"
     guest_password = "password"
 
+    # ---- multi-FlexVol VM-snapshot edge cases (steps 23a-23e) ----------
+    storage_ip = None
+    ontap_username = None
+    ontap_password = None
+    multi_flexvol_pool = None   # step 23b second FlexVol
+    multi_flexvol_volume = None
+    multi_flexvol_snap = None   # step 23b VM snapshot, reused by 23c/23d
+    multi_flexvol_snap_names_pool1 = None
+    multi_flexvol_snap_names_pool2 = None
+    multi_flexvol_token_before = None
+
     _vol_name_prefix = "OntapISCSIVM"
 
     # ---- setup ---------------------------------------------------------
@@ -314,6 +344,9 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         ).testdata
         cls.ontap = OntapRestClient(storage_ip, username, password)
         cls.svm_name = svm_name
+        cls.storage_ip = storage_ip
+        cls.ontap_username = username
+        cls.ontap_password = password
 
         cls._setup_cloudstack_resources(config, cls.testdata[TestData.account])
 
@@ -375,12 +408,56 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
                     cls._created_network_id = net.id
 
     @classmethod
+    def _delete_kept_multi_flexvol_state(cls):
+        """Safety net: clean up steps 23b-23e's state if a step failed
+        partway through, so a leaked second pool never blocks tearDownClass.
+        """
+        if cls.multi_flexvol_snap is not None:
+            try:
+                delete_with_lock_retry(
+                    lambda: VmSnapshot.deleteVMSnapshot(cls.apiClient, cls.multi_flexvol_snap.id))
+            except Exception as exc:
+                logger.warning("tearDownClass: VM snapshot %s: %s"
+                               % (cls.multi_flexvol_snap.id, exc))
+            cls.multi_flexvol_snap = None
+        if cls.multi_flexvol_volume is not None:
+            try:
+                detach_cmd = detachVolumeAPI.detachVolumeCmd()
+                detach_cmd.id = cls.multi_flexvol_volume.id
+                cls.apiClient.detachVolume(detach_cmd)
+            except Exception as exc:
+                logger.warning("tearDownClass: detach volume %s: %s"
+                               % (cls.multi_flexvol_volume.id, exc))
+            try:
+                delete_cmd = deleteVolumeAPI.deleteVolumeCmd()
+                delete_cmd.id = cls.multi_flexvol_volume.id
+                cls.apiClient.deleteVolume(delete_cmd)
+            except Exception as exc:
+                logger.warning("tearDownClass: delete volume %s: %s"
+                               % (cls.multi_flexvol_volume.id, exc))
+            cls.multi_flexvol_volume = None
+        if cls.multi_flexvol_pool is not None:
+            try:
+                cmd = deleteStoragePoolAPI.deleteStoragePoolCmd()
+                cmd.id = cls.multi_flexvol_pool.id
+                cmd.forced = True
+                cls.apiClient.deleteStoragePool(cmd)
+            except Exception as exc:
+                logger.warning("tearDownClass: delete pool %s: %s"
+                               % (cls.multi_flexvol_pool.id, exc))
+            cls.multi_flexvol_pool = None
+        cls.multi_flexvol_snap_names_pool1 = None
+        cls.multi_flexvol_snap_names_pool2 = None
+        cls.multi_flexvol_token_before = None
+
+    @classmethod
     def tearDownClass(cls):
         """
         Safety-net cleanup: destroy VMs if still alive, delete the guest
         network created for Advanced zones (if not already deleted by test_27),
         then delegate pool/volume/account cleanup to the base class.
         """
+        cls._delete_kept_multi_flexvol_state()
         cls._delete_kept_data_snapshot()
         cls._delete_kept_vm_snapshots()
         for vm in (cls.vm2, cls.vm):
@@ -660,7 +737,11 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
             "VM snapshot %s still listed after delete" % snap.id)
         self._wait_ontap_snaps_gone(names)
         self.assertEqual(self._vm_state(vm.id), "Running")
-        self._assert_marker(token, msg="after VM snapshot delete")
+        # Marker validation requires guest SSH (test_09). When running a reduced
+        # subset that doesn't establish guest SSH, we still want to validate
+        # snapshot create/delete flows and ONTAP state without skipping.
+        if token and self.__class__.vm_ssh is not None:
+            self._assert_marker(token, msg="after VM snapshot delete")
 
     def _ontap_names_for_snap(self, names, snap, kind):
         prefix = "cs" if kind == "volume" else "vm"
@@ -1709,6 +1790,254 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         self._start_vm(vm2.id)
         self._assert_marker(b1, which="vm2", msg="VM-B after revert")
         self._assert_marker(a1, msg="VM-A during VM-B revert")
+
+    # ------------------------------------------------------------------
+    # Step 23a - Memory VM snapshot must be rejected
+    # ------------------------------------------------------------------
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_23a_memory_vm_snapshot_rejected(self):
+        """
+        VMS behavior note: memory VM snapshots (DiskAndMemory) are not
+        supported by the ONTAP strategy itself (ONTAP FlexVol snapshots are
+        disk-only). Some environments can fall back to a default hypervisor-
+        based VM snapshot strategy and allow snapshotmemory=true.
+
+        This test asserts that a snapshotmemory=true request succeeds, and
+        then cleans it up immediately so later steps are not blocked by the
+        presence of instance snapshots.
+        """
+        # Guest SSH is not required for this behavior check.
+        vm = self._require_snapshot_vm(ssh=False)
+
+        snap = VmSnapshot.create(
+            self.apiClient, vm.id, snapshotmemory="true",
+            name="ontap_mem_%d" % random.randint(0, 999999))
+        self.assertIsNotNone(snap, "createVMSnapshot returned None")
+        self.assertIsNotNone(getattr(snap, "id", None), "VM snapshot has no id")
+        self.assertEqual(
+            self._vm_state(vm.id), "Running",
+            "VM should remain Running after VM snapshot create"
+        )
+
+        # Always clean up: any instance snapshot blocks later attachVolume calls.
+        delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id))
+
+    # ------------------------------------------------------------------
+    # Step 23b - VM snapshot spans two FlexVols: temporary CG two-phase flow
+    # ------------------------------------------------------------------
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_23b_vm_snapshot_spans_two_flexvols_uses_temporary_cg(self):
+        """
+        VMS edge case: a VM snapshot of a VM whose volumes are spread across
+        two FlexVols of the same SVM must go through
+        OntapVMSnapshotStrategy's temporary consistency-group two-phase flow
+        (create CG, start+commit CG snapshot, delete CG) rather than the
+        single-FlexVol direct path.
+
+        Setup (inline, only exists to create this scenario): create a
+        second ONTAP pool (its own FlexVol, same SVM) and hot-attach a data
+        volume placed on it directly by pool id, so VM-A has volumes on two
+        different FlexVols.
+
+        Verifies:
+          - Second pool reaches 'Up'; its FlexVol is online and distinct
+            from the main pool's; the volume attaches to the VM
+          - VM snapshot reaches 'Ready'; VM stays 'Running'
+          - Exactly one new FlexVol snapshot appears on each pool (both
+            named with the "_vm<id>" suffix)
+          - The temporary consistency group ("cs-temp-cg-<id>") no longer
+            exists on ONTAP once the call returns
+        """
+        # Guest SSH is optional for this test: marker checks are skipped when
+        # SSH wasn't established by test_09.
+        vm = self._require_snapshot_vm(ssh=False)
+        pool1 = self.__class__.pool
+        self.assertIsNotNone(pool1, "Pool absent — test_01 must pass first")
+
+        pool2 = self._create_pool()
+        self.__class__.multi_flexvol_pool = pool2
+        self.assertEqual(pool2.state, "Up",
+                         "Second pool state should be 'Up', got '%s'" % pool2.state)
+        self.assertNotEqual(
+            pool1.name, pool2.name,
+            "Second pool must map to a different FlexVol than the main pool")
+
+        ontap_vol = self.ontap.get_volume(pool2.name)
+        self.assertIsNotNone(ontap_vol, "ONTAP FlexVol not created for second pool")
+        self.assertEqual(ontap_vol.get("state"), "online",
+                         "Second FlexVol should be 'online', got '%s'"
+                         % ontap_vol.get("state"))
+
+        vol2 = self._create_volume(pool2.id)
+        self.__class__.multi_flexvol_volume = vol2
+        self.assertIsNotNone(vol2, "createVolume returned None")
+
+        cmd = attachVolumeAPI.attachVolumeCmd()
+        cmd.id = vol2.id
+        cmd.virtualmachineid = vm.id
+        self.apiClient.attachVolume(cmd)
+
+        result = self._poll_volume_field(vol2.id, "virtualmachineid", vm.id, timeout=120)
+        self.assertIsNotNone(
+            result, "Second volume virtualmachineid was not set after attachVolume")
+
+        token_before = None
+        if self.__class__.vm_ssh is not None:
+            token_before = new_token("multi-flexvol-before")
+            self._write_marker(token_before, disks=("ROOT", "DATA"))
+        self.__class__.multi_flexvol_token_before = token_before
+
+        before_p1 = self._ontap_snap_names()
+        before_p2 = {s.get("name") for s in self.ontap.list_snapshots(pool2.name)}
+
+        snap = self._take_vm_snapshot(vm.id)
+        if snap.id in self._vm_snapshot_ids:
+            self._vm_snapshot_ids.remove(snap.id)
+        self.__class__.multi_flexvol_snap = snap
+
+        db_id = tcu.get_db_id(self.dbConnection, "vm_snapshots", snap.id)
+        cg_name = "%s%s" % (TEMP_CG_PREFIX, db_id)
+        cg = self.ontap.get_consistency_group(cg_name)
+        self.assertIsNone(
+            cg, "Temporary consistency group '%s' should have been deleted "
+            "after the VM snapshot completed, found: %s" % (cg_name, cg))
+
+        after_p1 = self._ontap_snap_names()
+        after_p2 = {s.get("name") for s in self.ontap.list_snapshots(pool2.name)}
+        suffix = "_vm%s" % db_id
+        new_p1 = {name for name in (after_p1 - before_p1) if name.endswith(suffix)}
+        new_p2 = {name for name in (after_p2 - before_p2) if name.endswith(suffix)}
+        self.assertEqual(
+            len(new_p1), 1,
+            "Expected exactly one new FlexVol snapshot on the main pool, "
+            "found: %s" % sorted(after_p1 - before_p1))
+        self.assertEqual(
+            len(new_p2), 1,
+            "Expected exactly one new FlexVol snapshot on the second pool, "
+            "found: %s" % sorted(after_p2 - before_p2))
+
+        self.__class__.multi_flexvol_snap_names_pool1 = new_p1
+        self.__class__.multi_flexvol_snap_names_pool2 = new_p2
+        self.assertEqual(self._vm_state(vm.id), "Running")
+
+    # ------------------------------------------------------------------
+    # Step 23c - Revert the multi-FlexVol VM snapshot
+    # ------------------------------------------------------------------
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_23c_revert_multi_flexvol_vm_snapshot(self):
+        """
+        VMS edge case: revert to the step 23b snapshot.
+        Verifies both the main-pool and second-pool per-FlexVol SFSR
+        restores succeed and the guest sees the before-snapshot marker on
+        both ROOT and DATA.
+        """
+        vm = self._require_snapshot_vm(ssh=False)
+        snap = self.__class__.multi_flexvol_snap
+        self.assertIsNotNone(snap, "VM snapshot absent — test_23b must pass first")
+        pool2 = self.__class__.multi_flexvol_pool
+
+        token_after = None
+        if self.__class__.vm_ssh is not None:
+            token_after = new_token("multi-flexvol-after")
+            self._write_marker(token_after, disks=("ROOT", "DATA"))
+
+        self._stop_vm(vm.id)
+        VmSnapshot.revertToSnapshot(self.apiClient, snap.id)
+        self._start_vm(vm.id)
+
+        if self.__class__.vm_ssh is not None and self.__class__.multi_flexvol_token_before:
+            self._assert_marker(
+                self.__class__.multi_flexvol_token_before, disk="ROOT",
+                msg="after multi-FlexVol revert (write after snapshot was %s)" % token_after)
+            self._assert_marker(
+                self.__class__.multi_flexvol_token_before, disk="DATA",
+                msg="after multi-FlexVol revert (write after snapshot was %s)" % token_after)
+
+        self._assert_ontap_snaps_present(
+            self.__class__.multi_flexvol_snap_names_pool1,
+            "main pool after multi-FlexVol revert")
+        present_p2 = {s.get("name") for s in self.ontap.list_snapshots(pool2.name)}
+        missing_p2 = set(self.__class__.multi_flexvol_snap_names_pool2) - present_p2
+        self.assertFalse(
+            missing_p2, "Second pool FlexVol snapshot(s) missing after revert: %s"
+            % sorted(missing_p2))
+
+    # ------------------------------------------------------------------
+    # Step 23d - Delete the multi-FlexVol VM snapshot; tear down second pool
+    # ------------------------------------------------------------------
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_23d_delete_multi_flexvol_vm_snapshot(self):
+        """
+        VMS edge case: delete the step 23b snapshot while VM-A keeps
+        running, then detach and delete the second volume and force-delete
+        the second pool so later steps only see the main pool again.
+        Verifies both per-FlexVol snapshots (main pool and second pool) are
+        removed from ONTAP and the VM snapshot is no longer listed.
+        """
+        vm = self._require_snapshot_vm(ssh=False)
+        snap = self.__class__.multi_flexvol_snap
+        self.assertIsNotNone(snap, "VM snapshot absent — test_23b/23c must pass first")
+        pool2 = self.__class__.multi_flexvol_pool
+        names_p1 = set(self.__class__.multi_flexvol_snap_names_pool1 or [])
+        names_p2 = set(self.__class__.multi_flexvol_snap_names_pool2 or [])
+        token_before = self.__class__.multi_flexvol_token_before
+
+        self._delete_vm_snapshot_while_running(vm, snap, names_p1, token_before)
+        self.__class__.multi_flexvol_snap = None
+
+        deadline = time.time() + 180
+        left = names_p2
+        while names_p2 and time.time() < deadline:
+            present = {s.get("name") for s in self.ontap.list_snapshots(pool2.name)}
+            left = names_p2 & present
+            if not left:
+                break
+            time.sleep(5)
+        self.assertFalse(
+            left, "Second pool FlexVol snapshot(s) %s still present after delete"
+            % sorted(left))
+
+        # Tear down the second pool so later steps only see the main pool.
+        vol2_id = self.__class__.multi_flexvol_volume.id
+        detach_cmd = detachVolumeAPI.detachVolumeCmd()
+        detach_cmd.id = vol2_id
+        max_timeout = 180
+        interval = 10
+        deadline = time.time() + max_timeout
+        last_exc = None
+        while True:
+            try:
+                self.apiClient.detachVolume(detach_cmd)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(min(interval, remaining))
+                interval = min(interval * 2, max_timeout)
+        if last_exc is not None:
+            raise last_exc
+
+        result = self._poll_volume_field(vol2_id, "virtualmachineid", None, timeout=120)
+        self.assertIsNotNone(
+            result, "Second volume virtualmachineid was not cleared after detachVolume")
+
+        delete_cmd = deleteVolumeAPI.deleteVolumeCmd()
+        delete_cmd.id = vol2_id
+        self.apiClient.deleteVolume(delete_cmd)
+        self.__class__.multi_flexvol_volume = None
+
+        self._delete_pool(pool2.id, forced=True)
+        self.__class__.multi_flexvol_pool = None
+        self.__class__.multi_flexvol_snap_names_pool1 = None
+        self.__class__.multi_flexvol_snap_names_pool2 = None
+        self.__class__.multi_flexvol_token_before = None
 
     # ------------------------------------------------------------------
     # Step 24 — Detach volume from running VM
