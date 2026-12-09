@@ -1768,11 +1768,11 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self._assert_marker(a1, msg="VM-A during VM-B revert")
 
     # ------------------------------------------------------------------
-    # Step 23a - Memory VM snapshot must be rejected
+    # Step 23a - Memory VM snapshot is accepted (fallback strategy) and cleaned up
     # ------------------------------------------------------------------
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_23a_memory_vm_snapshot_rejected(self):
+    def test_23a_memory_vm_snapshot_accepted(self):
         """
         VMS behavior note: memory VM snapshots (DiskAndMemory) are not
         supported by the ONTAP strategy itself (ONTAP FlexVol snapshots are
