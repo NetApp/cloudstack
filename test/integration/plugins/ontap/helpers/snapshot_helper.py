@@ -1566,6 +1566,15 @@ class OntapSnapshotBase(OntapTestBase):
         vol = self.__class__.volume
         pool = self.__class__.pool
 
+        # Wait for the guest OS to finish booting before hot-attaching the
+        # data volume; otherwise CentOS 5.5 can miss the PCI hotplug event.
+        if self.__class__.network_id and self.__class__.vm_ssh is None:
+            host, port, _ = open_ssh_port(
+                self.apiClient, vm.id, self.__class__.network_id)
+            self.__class__.vm_ssh = (host, port)
+            with GuestSsh(host, port, self.guest_user, self.guest_password) as guest:
+                guest.run("true")
+
         cmd = attachVolumeAPI.attachVolumeCmd()
         cmd.id = vol.id
         cmd.virtualmachineid = vm.id
@@ -1646,8 +1655,10 @@ class OntapSnapshotBase(OntapTestBase):
         self.assertTrue(vols and getattr(vols[0], "virtualmachineid", None) == vm.id,
                         "DATA volume must be attached before the snapshot steps")
 
-        host, port, _ = open_ssh_port(self.apiClient, vm.id, self.__class__.network_id)
-        self.__class__.vm_ssh = (host, port)
+        if self.__class__.vm_ssh is None:
+            host, port, _ = open_ssh_port(
+                self.apiClient, vm.id, self.__class__.network_id)
+            self.__class__.vm_ssh = (host, port)
         token = new_token("ssh-access-test")
         self._write_marker(token, disks=("ROOT", "DATA"))
         self._assert_marker(token, disk="ROOT", msg="guest access")
