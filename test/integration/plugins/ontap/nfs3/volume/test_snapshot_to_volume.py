@@ -21,7 +21,7 @@ Snapshot-to-volume integration tests for ONTAP NFS3 primary storage (Marvin).
 Create volumes from ROOT and DATA volume snapshots of a running VM, attach them to
 VMs, and check each new volume in CloudStack and in ONTAP.
 
-Tests are numbered test_01 ... test_22 and must run in that order.  Each step
+Tests are numbered test_01 ... test_30 and must run in that order.  Each step
 builds on the shared state established by the previous step.
 
 Workflow:
@@ -47,7 +47,14 @@ Workflow:
   20  Reject createVolume when only another pool is available
   21  Reject createVolume when required snapshot metadata is missing
   22  Create a ROOT-snapshot volume with a larger disk offering
-  23  Destroy both VMs, delete the data volume and the pool
+  23  Deploy VM-Q with a QoS ROOT disk, create a QoS DATA volume, attach it to VM-Q and write a marker
+  24  Create a DATADISK (QCOW2) volume from a ROOT snapshot of VM-Q; it gets the ROOT QoS policy
+  25  Create a volume from a snapshot of the QoS DATA volume; attach it to VM-Q and verify its marker and QoS policy
+  26  Reject a ROOT-snapshot clone of VM-Q with a smaller QoS offering; no ONTAP policy is left behind
+  27  Create a ROOT-snapshot volume of VM-Q with a larger QoS disk offering
+  28  Create a volume from a snapshot of a QoS clone; it gets the QoS policy
+  29  Create a ROOT-snapshot clone with a unique QoS offering and delete it; its QoS policy is removed
+  30  Destroy the VMs, delete the QoS and data volumes and the pool
 Setup and cleanup steps are shared with the VM suite; see helpers/snapshot_helper.py.
 
 Guest login for the CentOS 5.5 template comes from ontap.cfg
@@ -80,6 +87,8 @@ from guest_ssh import new_token
 from helpers.snapshot_helper import (
     REQUIRED_SNAPSHOT_DETAILS,
     FAILED_VOLUME_STATES,
+    ROOT_QOS_MAX_IOPS,
+    SNAPSHOT_QOS_MAX_IOPS,
     OntapSnapshotBase,
     _guest_disk_names,
 )
@@ -103,6 +112,7 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
     """
 
     PROTOCOL = "NFS3"
+    WITH_QOS = True
 
     def _clone_object_exists(self, clone):
         """The clone's file is named after the volume UUID, inside the pool's FlexVol."""
@@ -868,6 +878,231 @@ class TestOntapNfs3SnapshotToVolume(OntapSnapshotBase):
                 logger.warning("test_22: disk offering cleanup deferred: %s" % exc)
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_23_destroy_vm_and_cleanup(self):
+    def test_23_prepare_qos_vm_with_qos_data_volume(self):
+        """Deploy VM-Q with a QoS ROOT disk, create a QoS DATA volume, attach it to VM-Q and write a marker."""
+        self.step_qos_prepare_vm_and_data_volume()
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_24_qos_root_snapshot_clone_gets_root_qos_policy(self):
+        """
+        Create a volume from a ROOT volume snapshot of VM-Q, whose ROOT disk has the QoS ROOT offering.
+        Verifies:
+          - the new volume reaches Ready on the ONTAP test pool
+          - CloudStack records it as DATADISK (not ROOT) with format QCOW2
+          - ONTAP has an object for it inside the pool's FlexVol
+          - the clone takes the ROOT offering and has the ROOT offering's maximum and its ONTAP QoS policy
+        """
+        vm = self._require_qos_vm()
+        before = self._ontap_snap_names()
+        snap = self._take_volume_snapshot(self._root_volume_for_vm(vm.id).id)
+        self._assert_new_ontap_snaps(before, [snap], "volume", "QoS ROOT snapshot for clone")
+
+        clone = self._create_clone(snap.id)
+        try:
+            self.assertEqual(getattr(clone, "type", None), "DATADISK",
+                             "Clone of a ROOT snapshot is %r, expected DATADISK"
+                             % getattr(clone, "type", None))
+            self.assertEqual(getattr(clone, "storageid", None), self.__class__.pool.id,
+                             "Clone of a ROOT snapshot is not on the ONTAP test pool")
+            self.assertEqual(self._db_volume_format(clone.id), "QCOW2",
+                             "Clone of a ROOT snapshot is not QCOW2 in the volumes table")
+            self.assertTrue(self._clone_object_exists(clone),
+                            "ONTAP object for the clone of a ROOT snapshot is missing")
+            self.assertEqual(clone.diskofferingid, self.__class__.root_disk_offering_id,
+                             "Clone of a ROOT snapshot did not take the ROOT disk offering")
+            self._assert_volume_qos(clone, self.PROTOCOL, self.__class__.pool, 0, ROOT_QOS_MAX_IOPS)
+        finally:
+            self._remove_clone(clone)
+        self._wait_clone_object_gone(clone)
+        self._finish_volume_snapshot(snap.id)
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_25_qos_data_snapshot_clone_gets_source_qos_policy(self):
+        """
+        Create a volume from a snapshot of the QoS DATA volume on VM-Q, attach it to VM-Q
+        and read the snapshot-time marker from it.
+        Verifies:
+          - the clone reaches Ready and has its own ONTAP object
+          - the clone holds the token written before the snapshot, not the one written after it
+          - the clone carries the QoS offering's maximum and its ONTAP QoS policy
+          - the clone detaches and is deleted, and its ONTAP object is removed
+        """
+        vm = self._require_qos_vm()
+        self._require_qos_data_attached(vm)
+        token_snap = new_token("qos-clone-snapshot-time")
+        token_after = new_token("qos-clone-after-snapshot")
+        self._write_qos_marker(token_snap)
+        before = self._ontap_snap_names()
+        snap = self._take_volume_snapshot(self.__class__.qos_volume.id)
+        self._assert_new_ontap_snaps(before, [snap], "volume", "QoS DATA snapshot for clone")
+        self._write_qos_marker(token_after)
+
+        clone = self._create_clone(snap.id)
+        try:
+            self._assert_volume_qos(clone, self.PROTOCOL, self.__class__.pool, 0, SNAPSHOT_QOS_MAX_IOPS)
+            self.assertTrue(self._clone_object_exists(clone),
+                            "ONTAP object for the QoS data clone is missing")
+            dev = self._attach_clone(clone, vm.id, "qos_vm")
+            found = self._clone_marker("qos_vm", dev)
+            self.assertEqual(
+                found, token_snap,
+                "QoS clone marker is %r, expected snapshot-time %r (post-snapshot token was %r)"
+                % (found, token_snap, token_after))
+            self._detach_clone(clone)
+        finally:
+            self._remove_clone(clone)
+        self._wait_clone_object_gone(clone)
+        self._finish_volume_snapshot(snap.id)
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_26_reject_smaller_root_offering_leaves_no_qos_policy(self):
+        """
+        Create a volume from a ROOT snapshot of VM-Q with a disk offering smaller than
+        the ROOT disk.
+        Verifies:
+          - the request is rejected
+          - no volume record is left behind and no file is added to the FlexVol
+          - the rejected QoS offering leaves no ONTAP policy behind, and the QoS DATA volume keeps its QoS policy
+        """
+        vm = self._require_qos_vm()
+        root = self._root_volume_for_vm(vm.id)
+        offering_gib = (int(root.size) - 1) // (1024 ** 3)
+        if offering_gib < 1:
+            self.skipTest("ROOT disk is %d bytes; no smaller offering of at least 1 GiB exists"
+                          % int(root.size))
+        before = self._ontap_snap_names()
+        snap = self._take_volume_snapshot(root.id)
+        self._assert_new_ontap_snaps(before, [snap], "volume",
+                                     "QoS ROOT snapshot for rejected clone")
+
+        small = self._qos_disk_offering(offering_gib, 810)
+        try:
+            message = self._expect_clone_rejected(snap.id, disk_offering_id=small.id)
+            logger.info("test_26: %d GiB offering for a %d byte ROOT snapshot rejected: %s"
+                        % (offering_gib, int(root.size), message))
+            self.assertIn("Invalid size for volume creation", message,
+                          "Rejection is not the size check: %s" % message)
+            self._assert_policy_absent(810)
+            self._assert_source_data_qos()
+        finally:
+            self._finish_volume_snapshot(snap.id)
+            try:
+                small.delete(self.apiClient)
+                self.__class__._cleanup.remove(small)
+            except Exception as exc:
+                logger.warning("test_26: could not delete disk offering %s, "
+                               "tearDownClass will retry: %s" % (small.id, exc))
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_27_root_snapshot_larger_offering_gets_own_qos_policy(self):
+        """
+        Create a volume from a ROOT snapshot of VM-Q using a larger QoS disk offering.
+        Verifies:
+          - the clone is Ready at the larger size on the offering
+          - the clone has the offering's maximum and the matching ONTAP policy
+          - the QoS DATA volume still has its max-only policy
+        """
+        vm = self._require_qos_vm()
+        root = self._root_volume_for_vm(vm.id)
+        gib = 1024 ** 3
+        offering_gib = ((int(root.size) + gib - 1) // gib) + 1
+        offering = self._qos_disk_offering(offering_gib, 800)
+        snap = self._take_volume_snapshot_when_accepted(root.id)
+        clone = None
+        try:
+            response = self._request_clone(
+                snap.id, disk_offering_id=offering.id)
+            self._extra_volume_ids.append(response.id)
+            clone = self._poll_volume_field(
+                response.id, "state", "Ready", timeout=600)
+            self.assertIsNotNone(
+                clone, "Volume from ROOT snapshot with larger offering did not reach Ready")
+            self.assertEqual(clone.diskofferingid, offering.id)
+            self.assertEqual(int(clone.size), offering_gib * gib)
+            self.assertTrue(self._clone_object_exists(clone))
+            self._assert_volume_qos(clone, self.PROTOCOL, self.__class__.pool, 0, 800)
+            self._assert_source_data_qos()
+        finally:
+            if clone is not None:
+                self._remove_clone(clone)
+                self._wait_clone_object_gone(clone)
+            self._finish_volume_snapshot(snap.id)
+            try:
+                offering.delete(self.apiClient)
+                self.__class__._cleanup.remove(offering)
+            except Exception as exc:
+                logger.warning("test_27: disk offering cleanup deferred: %s" % exc)
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_28_qos_clone_of_clone_snapshot_gets_qos_policy(self):
+        """
+        Snapshot a clone of the QoS DATA volume, then create a volume from that snapshot.
+        Verifies:
+          - the snapshot of the clone reaches BackedUp
+          - the new volume is Ready and has its own ONTAP object
+          - the new volume carries the QoS offering's maximum and its ONTAP QoS policy
+        """
+        self._require_qos_data_attached(self._require_qos_vm())
+        snap = self._take_volume_snapshot_when_accepted(self.__class__.qos_volume.id)
+        clone = self._create_clone(snap.id)
+        clone_snap = self._take_volume_snapshot_when_accepted(clone.id)
+        self.assertEqual(clone_snap.state, "BackedUp",
+                         "Snapshot of the QoS clone is %s, expected BackedUp" % clone_snap.state)
+
+        new = self._create_clone(clone_snap.id)
+        try:
+            self._assert_volume_qos(new, self.PROTOCOL, self.__class__.pool, 0, SNAPSHOT_QOS_MAX_IOPS)
+            self.assertTrue(self._clone_object_exists(new),
+                            "ONTAP object for the volume from the QoS clone's snapshot is missing")
+        finally:
+            self._remove_clone(new)
+        self._wait_clone_object_gone(new)
+        self._finish_volume_snapshot(clone_snap.id)
+        self._remove_clone(clone)
+        self._wait_clone_object_gone(clone)
+        self._finish_volume_snapshot(snap.id)
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_29_qos_clone_delete_cleans_up_unused_qos_policy(self):
+        """
+        Create a volume from a ROOT snapshot of VM-Q with a unique QoS disk offering
+        (unique maximum), then delete the clone.
+        Verifies:
+          - the clone gets the unique ONTAP QoS policy while it exists
+          - deleting the clone removes the ONTAP object and deletes the unused QoS policy
+          - VM-Q's ROOT disk and the QoS DATA volume keep their own QoS policies
+        """
+        vm = self._require_qos_vm()
+        root = self._root_volume_for_vm(vm.id)
+        gib = 1024 ** 3
+        offering_gib = ((int(root.size) + gib - 1) // gib) + 1
+        offering = self._qos_disk_offering(offering_gib, 820)
+        snap = self._take_volume_snapshot_when_accepted(root.id)
+        clone = None
+        try:
+            response = self._request_clone(snap.id, disk_offering_id=offering.id)
+            self._extra_volume_ids.append(response.id)
+            clone = self._poll_volume_field(response.id, "state", "Ready", timeout=600)
+            self.assertIsNotNone(clone, "QoS clone with unique offering did not reach Ready")
+            self._assert_volume_qos(clone, self.PROTOCOL, self.__class__.pool, 0, 820)
+            self._remove_clone(clone)
+            self._wait_clone_object_gone(clone)
+            clone = None
+            self._assert_policy_absent(820)
+            self._assert_volume_qos(root, self.PROTOCOL, self.__class__.pool, 0, ROOT_QOS_MAX_IOPS)
+            self._assert_source_data_qos()
+        finally:
+            if clone is not None:
+                self._remove_clone(clone)
+                self._wait_clone_object_gone(clone)
+            self._finish_volume_snapshot(snap.id)
+            try:
+                offering.delete(self.apiClient)
+                self.__class__._cleanup.remove(offering)
+            except Exception as exc:
+                logger.warning("test_29: disk offering cleanup deferred: %s" % exc)
+
+    @attr(tags=[TAG], required_hardware=True)
+    def test_30_destroy_vm_and_cleanup(self):
         """Destroy the VMs, delete the data volume and the pool."""
         self.step_27_destroy_vm_and_cleanup()
