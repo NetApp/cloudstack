@@ -25,6 +25,7 @@
 #   bash test/integration/plugins/ontap/run_tests.sh nfs3       # all NFS3 suites
 #   bash test/integration/plugins/ontap/run_tests.sh both         # iscsi then nfs3
 #   bash test/integration/plugins/ontap/run_tests.sh migration  # setup + ordered migration suites
+#   bash test/integration/plugins/ontap/run_tests.sh asup       # ASUP telemetry (nightly; not presubmit)
 #   bash test/integration/plugins/ontap/run_tests.sh nfs3_workflow  # single suite
 
 ONTAP_DIR=test/integration/plugins/ontap
@@ -87,6 +88,10 @@ MIGRATION_SUITES=(
     "Stopped VM storage migration|stopped_vm|${ONTAP_DIR}/migration/test_02_stopped_vm_storage_migration.py"
     "Volume migration|volume_migration|${ONTAP_DIR}/migration/test_03_volume_migration.py"
     "Compute-only live migration|compute_only|${ONTAP_DIR}/migration/test_04_compute_only_migration.py"
+)
+
+ASUP_SUITES=(
+    "ONTAP ASUP telemetry|asup|${ONTAP_DIR}/asup/test_asup_telemetry.py"
 )
 
 record_results() {
@@ -244,6 +249,9 @@ should_run_tag() {
                 "$tag" == "stopped_vm" || "$tag" == "volume_migration" ||
                 "$tag" == "compute_only" ]]
             ;;
+        asup)
+            [[ "$tag" == "asup" ]]
+            ;;
         *)
             [[ "$FILTER" == "$tag" ]]
             ;;
@@ -384,14 +392,31 @@ run_migration_batch() {
     finalize_batch
 }
 
+run_asup_suites() {
+    local entry label tag file
+    for entry in "${ASUP_SUITES[@]}"; do
+        IFS='|' read -r label tag file <<< "$entry"
+        run_group "$label" "$tag" "$file"
+    done
+}
+
+run_asup_batch() {
+    local parent_dir="${1:-}"
+    init_batch "asup" "$parent_dir"
+    run_asup_suites
+    finalize_batch
+}
+
 run_single_suite_by_tag() {
     local want_tag="$1"
     local entry label tag file
-    for entry in "${ISCSI_SUITES[@]}" "${NFS3_SUITES[@]}" "${MIGRATION_SUITES[@]}"; do
+    for entry in "${ISCSI_SUITES[@]}" "${NFS3_SUITES[@]}" "${MIGRATION_SUITES[@]}" "${ASUP_SUITES[@]}"; do
         IFS='|' read -r label tag file <<< "$entry"
         if [[ "$tag" == "$want_tag" ]]; then
             if [[ "$want_tag" == iscsi_* ]]; then
                 check_ontap_prereqs iscsi
+            elif [[ "$want_tag" == "asup" ]]; then
+                check_ontap_prereqs both
             else
                 check_ontap_prereqs nfs3
             fi
@@ -429,6 +454,7 @@ case "$FILTER" in
         run_protocol_batch iscsi "$BOTH_DIR"
         run_protocol_batch nfs3 "$BOTH_DIR"
         run_migration_batch "$BOTH_DIR"
+        run_asup_batch "$BOTH_DIR"
         write_combined_both_summary "$BOTH_DIR"
         ;;
     both)
@@ -451,6 +477,10 @@ case "$FILTER" in
             "${ONTAP_DIR}/zone_setup/test_setup_zone.py"
         run_migration_batch
         ;;
+    asup)
+        check_ontap_prereqs both
+        run_asup_batch
+        ;;
     setup_zone)
         run_group "Advanced zone setup" "setup_zone" \
             "${ONTAP_DIR}/zone_setup/test_setup_zone.py"
@@ -466,7 +496,7 @@ case "$FILTER" in
             print_final_summary
         else
             echo "Unknown filter: $FILTER" >&2
-            echo "Use: all | both | iscsi | nfs3 | migration | setup_zone | cleanup_zone | <suite_tag>" >&2
+            echo "Use: all | both | iscsi | nfs3 | migration | asup | setup_zone | cleanup_zone | <suite_tag>" >&2
             exit 1
         fi
         ;;
