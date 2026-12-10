@@ -159,6 +159,12 @@ class GuestSsh(object):
         return self.run("cat %s 2>/dev/null; true" % ROOT_MARKER).strip()
 
     def write_data_marker(self, token):
+        self.run(
+            "for i in $(seq 1 30); do "
+            "[ -b /dev/vdb ] || [ -b /dev/sdb ] && break; "
+            "sleep 1; "
+            "done"
+        )
         self.run(_DATA_FORMAT_CMD)
         self.run("echo '%s' > %s && sync" % (token, DATA_MARKER))
 
