@@ -19,7 +19,7 @@
 
 # ONTAP Integration Test Cases
 
-Complete reference for all 151 test cases across 12 test suites.
+Complete reference for all 290 test cases across 18 test suites.
 Each suite is sequential — tests must run in numbered order; each step builds on state created by the previous step.
 
 ---
@@ -99,7 +99,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 **File:** `nfs3/pool/test_zone_scoped_pool.py`
 **Class:** `TestOntapZoneScopedPool`
 **Tag:** `zone_pool`
-**Total:** 5 tests | **Scope:** zone-scoped NFS3 pool (scope=ZONE, all hosts in zone connected)
+**Total:** 6 tests | **Scope:** zone-scoped NFS3 pool (scope=ZONE, all hosts in zone connected). Test 06 is isolated: it creates and deletes its own pool after test 05 has deleted the first one
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
@@ -108,6 +108,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | 03 | `test_03_disable_zone_scoped_pool` | Disable the zone-scoped pool | test_02 | `pool.state == "Disabled"` | FlexVol unchanged; export policy unchanged | positive |
 | 04 | `test_04_enable_zone_scoped_pool` | Re-enable the zone-scoped pool | test_03 | `pool.state == "Up"` | FlexVol unchanged; export policy unchanged | positive |
 | 05 | `test_05_delete_zone_scoped_pool` | Enter maintenance and force-delete the zone-scoped pool | test_04 | Pool no longer listed | FlexVol deleted; export policy deleted | positive |
+| 06 | `test_06_zone_scoped_pool_accepts_capacity_iops` | Create a zone-scoped pool with `capacityiops` 5000, then enter maintenance, unmount it on the KVM hosts, and force-delete it | isolated | `pool.state == "Up"`; `listStoragePools` returns `capacityiops` 5000; pool no longer listed after delete | FlexVol `online` after create; FlexVol and export policy deleted after delete | positive |
 
 ---
 
@@ -120,7 +121,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
-| 01 | `test_01_create_pool_and_volume` | Create NFS3 pool and allocate a CloudStack data volume | setUpClass | `pool.state == "Up"`; volume object non-None | FlexVol `online` after volume allocation; export policy present — **no new ONTAP object per volume** (FlexVol is shared) | positive |
+| 01 | `test_01_create_pool_and_volume` | Create NFS3 pool and allocate a CloudStack data volume with no IOPS | setUpClass | `pool.state == "Up"`; volume object non-None; `miniops` and `maxiops` are 0 | FlexVol `online` after volume allocation; export policy present; the volume file has no `qos_policy` | positive |
 | 02 | `test_02_delete_volume` | Delete the CS data volume — for NFS3 only the CS record is removed | test_01 (`pool`, `volume`) | Volume no longer listed in `listVolumes` | FlexVol still `online` and **unaffected**; export policy still present | positive |
 | 03 | `test_03_recreate_volume_for_delete_tests` | Re-create a volume on the pool (setup for negative tests 04–05) | test_02 | New volume object non-None | FlexVol still `online` | positive |
 | 04 | `test_04_forced_false_delete_with_volume_fails` | Enter maintenance then attempt `deleteStoragePool(forced=False)` while volume exists — must be rejected | test_03 (`pool`, `volume`) | `deleteStoragePool(forced=False)` raises `CloudstackAPIException`; pool still in `Maintenance` state | No ONTAP objects removed | negative |
@@ -169,6 +170,68 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 ---
 
+## Suite 5a — NFS3 Snapshot to Volume
+
+**File:** `nfs3/volume/test_snapshot_to_volume.py`
+**Class:** `TestOntapNfs3SnapshotToVolume`
+**Tag:** `nfs3_snapshot_to_volume`
+**Total:** 23 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach and CloudStack/ONTAP checks. Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_nfs3_pool` | Create the NFS3 primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_prepare_vm_with_data_volume` | Create the data volume, deploy VM-A, attach the volume, open SSH and write ROOT and DATA files | test_01 (`pool`) | Volume Ready and attached; VM-A Running; both markers read back | FlexVol online; source files present | positive |
+| 03 | `test_03_deploy_second_vm` | Deploy a second VM on the same pool | test_05 | VM-B `Running`; ROOT on the pool | ROOT file present on the shared FlexVol | positive |
+| 04 | `test_04_create_volume_from_root_snapshot` | Create a volume from a ROOT snapshot of the running VM | setup tests 01–03 (`vm`) | Volume `Ready` on the test pool; type `DATADISK`; `volumes.format` is `QCOW2` | Clone file (named after the volume UUID) exists in the FlexVol; removed after the clone is deleted | positive |
+| 05 | `test_05_create_volume_from_data_snapshot` | Create a volume from a DATA snapshot, attach it to the running VM and read the snapshot-time marker | setup tests 01–03 (`vm`, `volume`) | Clone `Ready`; marker is the snapshot-time token, not the one written after the snapshot; clone detaches and is deleted | Clone has its own file; file removed after the delete | positive |
+| 06 | `test_03_detach_and_reattach_clone_on_second_vm` | Write to a clone on VM-A, detach it, attach it to VM-B and read it back | setup tests 01–03 (`vm2`) | Write reads back on VM-A; same data reads on VM-B | Clone file stays in the FlexVol while detached; removed after the delete | positive |
+| 07 | `test_04_clone_is_independent_of_source` | Write to a clone, then to its source, and check each keeps its own data | setup tests 01–03 (`vm`, `volume`) | Clone holds the snapshot-time token; a write to the clone leaves the source marker unchanged; a write to the source leaves the clone marker unchanged | Clone file removed after the delete | positive |
+| 08 | `test_05_reject_clone_from_vm_snapshot` | Pass a VM snapshot ID to `createVolume` | setup tests 01–03 (`vm`) | Request is rejected naming `snapshotid` (does not exist); no volume record is left behind; the VM snapshot stays `Ready` | No file is added to the FlexVol | negative |
+| 09 | `test_06_reject_smaller_offering_for_root_snapshot` | Create a volume from a ROOT snapshot with a disk offering smaller than the ROOT disk | setup tests 01–03 (`vm`) | Request is rejected with `Invalid size for volume creation`; no volume record is left behind | No file is added to the FlexVol | negative |
+| 10 | `test_07_reject_attach_of_attached_clone_to_second_vm` | Attach a clone to VM-A, then attach it to VM-B without detaching | setup tests 01–03 (`vm`, `vm2`) | Second attach is rejected because the volume is already attached (`Please specify a volume that is not attached to any VM`); clone still references VM-A; VM-A still reads its marker; VM-B sees no new disk | Clone file stays in the FlexVol and no file is added (NFS3 has no per-volume access map) | negative |
+| 11 | `test_08_delete_snapshot_during_create` | Submit `createVolume` from a DATA snapshot without waiting, then delete the snapshot while the create is in flight | setup tests 01–03 (`vm`, `volume`) | Outcome is deterministic: if the create succeeds, the clone is `Ready` as `QCOW2` and is cleaned up; if it fails, no volume record is left behind. The snapshot is gone from CloudStack and ONTAP either way; the VM stays `Running` | Exactly one new file for the clone when it succeeds; no file added when it fails; FlexVol file set returns to baseline | positive or negative (race) |
+| 12 | `test_09_create_volume_keeps_offering_and_size` | `createVolume(snapshotid)` with no disk offering; the clone takes the source's offering and size | setup tests 01–03 (`vm`, `volume`) | Clone Ready as DATADISK on the pool, QCOW2; same offering and size as the source; no `cloneOfSnapshot` detail | One new file for the clone; source file unchanged | positive |
+| 13 | `test_10_reject_disk_offering_with_snapshot` | Pass both `snapshotid` and `diskofferingid` | setup tests 01–03 (`vm`) | Rejected with `Disk Offering ID cannot be passed`; no volume record left | No file added to the FlexVol | negative |
+| 14 | `test_11_create_volumes_concurrently_from_snapshot` | Three `createVolume(snapshotid)` requests at the same moment | setup tests 01–03 (`vm`) | All Ready as distinct DATADISK volumes on the pool | Exactly three new files, one per volume | positive |
+| 15 | `test_12_create_volume_after_source_deleted` | Snapshot a second data volume, delete it, then clone from the kept snapshot | setup tests 01–03 (`pool`) | Clone Ready as QCOW2 on the pool | Source file removed when the source is deleted; clone has its own file | positive |
+| 16 | `test_13_create_volume_from_snapshot_of_clone` | Snapshot a clone, then create a volume from that snapshot | setup tests 01–03 (`vm`, `volume`) | Snapshot of the clone `BackedUp`; new volume Ready as QCOW2 | Own FlexVol snapshot; new volume has its own file | positive |
+| 17 | `test_14_reject_create_when_ontap_snapshot_missing` | Delete a snapshot's FlexVol snapshot on ONTAP, then `createVolume` from the CloudStack snapshot | setup tests 01–03 (`vm`) | Request fails; no usable volume record | No file added to the FlexVol | negative |
+| 18 | `test_15_reject_create_on_disabled_pool` | Disable the pool; create is rejected; enable it again; the same snapshot then gives a clone | setup tests 01–03 (`vm`) | Rejected while Disabled; clone Ready once the pool is `Up` | No file added while Disabled | negative then positive |
+| 19 | `test_16_reject_nonexistent_snapshot` | `createVolume` with a random snapshot UUID | setup tests 01–03 | Rejected as an unknown `snapshotid`; no volume record left | No file added | negative |
+| 20 | `test_17_reject_create_on_different_pool` | Create a second pool and disable the suite pool so only the second can be chosen | setup tests 01–03 (`vm`, `volume`) | Rejected; suite pool re-enabled and second pool removed | No file added to either pool's FlexVol | negative |
+| 21 | `test_18_reject_create_with_missing_snapshot_metadata` | Delete each required `snapshot_details` row in turn, attempt the create, restore the row | setup tests 01–03 (`vm`) | Each attempt rejected; with all rows restored a clone is created | No file added while a row is missing | negative then positive |
+| 22 | `test_22_create_root_snapshot_volume_with_larger_offering` | Create a volume from a ROOT snapshot with a disk offering larger than the ROOT disk | setup tests 01–03 (`vm`) | Volume Ready as DATADISK on the test pool; larger offering and size recorded | Clone file exists in the FlexVol and is removed during cleanup | positive |
+| 23 | `test_23_destroy_vm_and_cleanup` | Destroy the VMs, delete the data volume and the pool | test_22 | VMs and volume no longer listed; pool no longer listed | FlexVol deleted; export policy deleted | cleanup |
+
+---
+## Suite 5b — NFS3 Snapshot to Template
+
+**File:** `nfs3/template/test_snapshot_to_template.py`
+**Class:** `TestOntapNfs3SnapshotToTemplate`
+**Tag:** `nfs3_snapshot_to_template`
+**Total:** 17 tests | **Scope:** dedicated create-template-from-snapshot coverage for ROOT and DATA volume snapshots, including chained template deployment and CloudStack/ONTAP checks. Setup (01–05) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_nfs3_pool` | Create the NFS3 primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_create_ontap_data_volume` | Create a CloudStack data volume on the ONTAP pool | test_01 (`pool`) | Volume listed in `listVolumes` | FlexVol still `online` | positive |
+| 03 | `test_03_deploy_vm` | Deploy a VM whose ROOT disk is on the ONTAP pool | test_02 (`pool`, `volume`) | `vm.state == "Running"`; ROOT on the pool | Template cache seeded | positive |
+| 04 | `test_04_attach_volume_to_vm` | Attach the data volume to the running VM | test_03 (`vm`, `volume`) | `volume.virtualmachineid == vm.id` | Data volume present on the pool | positive |
+| 05 | `test_05_open_ssh_and_write_root_data_files` | Open an SSH port forward; write ROOT and DATA marker files | test_04 | SSH login succeeds; both markers read back | FlexVol still `online` | positive |
+| 06 | `test_06_create_template_from_root_snapshot` | Snapshot the running VM root disk, create a template, deploy a VM from it | setup tests 01–05 (`vm`) | Template is Ready; deployed VM has the file; suite VM stays Running; snapshot stays BackedUp | FlexVol snapshot remains; FlexVol files unchanged by the template create | positive |
+| 07 | `test_07_template_from_older_root_snapshot` | Two ROOT snapshots taken in order; template from the older one | setup tests 01–05 (`vm`) | Deployed VM has the older file and not the newer one | Both FlexVol snapshots remain | positive |
+| 08 | `test_08_two_templates_from_two_snapshots` | Two createTemplate calls at the same time, one per snapshot | setup tests 01–05 (`vm`) | Both templates Ready and distinct; both snapshots BackedUp | Both FlexVol snapshots remain; FlexVol files unchanged | positive |
+| 09 | `test_09_delete_template_keeps_snapshot` | Delete the template | setup tests 01–05 (`vm`) | Template gone; snapshot BackedUp | FlexVol snapshot remains | positive |
+| 10 | `test_10_delete_snapshot_keeps_template` | Delete the source snapshot after the template is Ready | setup tests 01–05 (`vm`) | Template still Ready and deploys with the file | FlexVol snapshot removed; template unaffected | positive |
+| 11 | `test_11_template_stores_attributes` | Create with password-enabled and dynamically-scalable set | setup tests 01–05 (`vm`) | Template stores both flags and the suite OS type | Snapshot remains | positive |
+| 12 | `test_12_template_after_vm_expunged` | Snapshot a VM, expunge it, then create the template | setup tests 01–05 (`vm`) | Template Ready; deploys with the file | Snapshot remains | positive |
+| 13 | `test_13_data_snapshot_template_unbootable` | Template from a DATA snapshot; deploy from it | setup tests 01–05 (`vm`, `volume`) | Deploy succeeds and the VM reaches Running; on the KVM host libvirt reports it running and its root disk read counter stays flat and under 8 MiB (no OS loaded); SSH is unreachable | Snapshot remains | negative |
+| 14 | `test_14_reject_missing_template_fields` | createTemplate with an empty name, then with no OS type | setup tests 01–05 (`vm`) | Both calls rejected; no template created | FlexVol files unchanged; snapshot remains | negative |
+| 15 | `test_15_reject_second_template_same_snapshot` | Two createTemplate calls for one snapshot at the same time | setup tests 01–05 (`vm`) | One succeeds and is Ready; the other is rejected with a concurrent or duplicate-state error; the loser is not Ready, no template stays in Creating, the account gains exactly one template, the snapshot returns to BackedUp | Snapshot remains; FlexVol files unchanged | negative |
+| 16 | `test_16_template_chain_preserves_root_not_data` | Create template-1, deploy VM-1, write ROOT and attached DATA markers, create template-2 from VM-1's ROOT snapshot, then deploy VM-2 | setup tests 01–05 (`vm`, `volume`) | VM-1 contains template-1 ROOT data; VM-2 contains VM-1's updated ROOT data; neither deployed VM inherits a DATA disk | Both ROOT snapshots remain; DATA file is separate from both templates | positive |
+| 17 | `test_17_destroy_vm_and_cleanup` | Destroy the VM, delete the data volume and the pool | test_16 | VM and volume no longer listed; pool no longer listed | FlexVol deleted; export policy deleted | cleanup |
+
+---
 ## Suite 6 — iSCSI Pool Lifecycle
 
 **File:** `iscsi/pool/test_pool_lifecycle.py`
@@ -232,7 +295,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 **File:** `iscsi/pool/test_zone_scoped_pool.py`
 **Class:** `TestOntapISCSIZoneScopedPool`
 **Tag:** `iscsi_zone_pool`
-**Total:** 5 tests | **Scope:** zone-scoped iSCSI pool (scope=ZONE)
+**Total:** 6 tests | **Scope:** zone-scoped iSCSI pool (scope=ZONE). Test 06 is isolated: it creates and deletes its own pool after test 05 has deleted the first one
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
@@ -241,6 +304,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | 03 | `test_03_disable_zone_scoped_pool` | Disable pool | test_02 | `pool.state == "Disabled"` | FlexVol unchanged; igroups unchanged | positive |
 | 04 | `test_04_enable_zone_scoped_pool` | Re-enable pool | test_03 | `pool.state == "Up"` | FlexVol unchanged; igroups unchanged | positive |
 | 05 | `test_05_delete_zone_scoped_pool` | Enter maintenance then delete pool | test_04 | Pool no longer listed | FlexVol and test-pool maps deleted; shared igroup baseline restored | positive |
+| 06 | `test_06_zone_scoped_pool_accepts_capacity_iops` | Create a zone-scoped pool with `capacityiops` 5000, then enter maintenance and force-delete it | isolated | `pool.state == "Up"`; `listStoragePools` returns `capacityiops` 5000; pool no longer listed after delete | FlexVol `online` after create; FlexVol deleted after delete | positive |
 
 ---
 
@@ -253,7 +317,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
-| 01 | `test_01_create_pool_and_volume` | Create iSCSI pool and allocate a data volume — a LUN is created inside the pool's FlexVol | setUpClass | `pool.state == "Up"`; volume non-None | FlexVol `online`; ≥1 LUN in FlexVol (`list_luns_in_volume`) | positive |
+| 01 | `test_01_create_pool_and_volume` | Create iSCSI pool and allocate a data volume with no IOPS — a LUN is created inside the pool's FlexVol | setUpClass | `pool.state == "Up"`; volume non-None; `miniops` and `maxiops` are 0 | FlexVol `online`; ≥1 LUN in FlexVol; that LUN has no `qos_policy` (`get_lun`) | positive |
 | 02 | `test_02_delete_volume` | Delete the volume — the LUN is removed from the FlexVol | test_01 (`pool`, `volume`) | Volume no longer listed | LUN no longer in FlexVol; FlexVol itself still `online` | positive |
 | 03 | `test_03_recreate_volume_for_delete_tests` | Re-create a volume (LUN re-created) — setup for negative tests | test_02 | New volume non-None | LUN present in FlexVol again | positive |
 | 04 | `test_04_forced_false_delete_with_volume_fails` | Enter maintenance then attempt `deleteStoragePool(forced=False)` with LUN present — must be rejected | test_03 (`pool`, `volume`) | `CloudstackAPIException` raised; pool still in `Maintenance` | No ONTAP objects removed | negative |
@@ -304,6 +368,69 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 ---
 
+## Suite 10a — iSCSI Snapshot to Volume
+
+**File:** `iscsi/volume/test_snapshot_to_volume.py`
+**Class:** `TestOntapIscsiSnapshotToVolume`
+**Tag:** `iscsi_snapshot_to_volume`
+**Total:** 24 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach and CloudStack/ONTAP checks. Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_iscsi_pool` | Create the iSCSI primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_prepare_vm_with_data_volume` | Create the data volume, deploy VM-A, attach the volume, open SSH and write ROOT and DATA files | test_01 (`pool`) | Volume Ready and attached; VM-A Running; both markers read back | FlexVol online; ROOT and DATA LUNs present and mapped | positive |
+| 03 | `test_03_deploy_second_vm` | Deploy a second VM on the same pool | test_05 | VM-B `Running`; ROOT on the pool | ROOT file present on the shared FlexVol | positive |
+| 04 | `test_04_create_volume_from_root_snapshot` | Create a volume from a ROOT snapshot of the running VM | setup tests 01–03 (`vm`) | Volume `Ready` on the test pool; type `DATADISK`; `volumes.format` is `RAW` | Clone LUN exists in the FlexVol; removed after the clone is deleted | positive |
+| 05 | `test_05_create_volume_from_data_snapshot` | Create a volume from a DATA snapshot, attach it to the running VM and read the snapshot-time marker | setup tests 01–03 (`vm`, `volume`) | Clone `Ready`; marker is the snapshot-time token, not the one written after the snapshot; clone detaches and is deleted | Clone has its own LUN; LUN removed after the delete | positive |
+| 06 | `test_03_detach_and_reattach_clone_on_second_vm` | Write to a clone on VM-A, detach it, attach it to VM-B and read it back | setup tests 01–03 (`vm2`) | Write reads back on VM-A; same data reads on VM-B | Clone LUN stays in the FlexVol while detached; removed after the delete | positive |
+| 07 | `test_04_clone_is_independent_of_source` | Write to a clone, then to its source, and check each keeps its own data | setup tests 01–03 (`vm`, `volume`) | Clone holds the snapshot-time token; a write to the clone leaves the source marker unchanged; a write to the source leaves the clone marker unchanged | Clone LUN removed after the delete | positive |
+| 08 | `test_05_reject_clone_from_vm_snapshot` | Pass a VM snapshot ID to `createVolume` | setup tests 01–03 (`vm`) | Request is rejected; no volume record is left behind; the VM snapshot stays `Ready` | FlexVol gains and loses no LUN | negative |
+| 09 | `test_06_reject_smaller_offering_for_root_snapshot` | Create a volume from a ROOT snapshot with a disk offering smaller than the ROOT disk | setup tests 01–03 (`vm`) | Request is rejected; no volume record is left behind | FlexVol gains and loses no LUN | negative |
+| 10 | `test_07_reject_attach_of_attached_clone_to_second_vm` | Attach a clone to VM-A, then attach it to VM-B without detaching | setup tests 01–03 (`vm`, `vm2`) | Second attach is rejected because the volume is already attached (`Please specify a volume that is not attached to any VM`); clone still references VM-A; VM-A still reads its marker; VM-B sees no new disk | Clone LUN maps unchanged: VM-A's map remains, none added for VM-B | negative |
+| 11 | `test_08_delete_snapshot_during_create` | Submit `createVolume` from a DATA snapshot without waiting, then delete the snapshot while the create is in flight | setup tests 01–03 (`vm`, `volume`) | Outcome is deterministic: if the create succeeds, the clone is `Ready` as `RAW` and is cleaned up; if it fails, no volume record is left behind. The snapshot is gone from CloudStack and ONTAP either way; the VM stays `Running` | Exactly one new LUN for the clone when it succeeds; no LUN added when it fails; FlexVol LUN set returns to baseline | positive or negative (race) |
+| 12 | `test_09_create_volume_keeps_offering_and_size` | `createVolume(snapshotid)` with no disk offering; the clone takes the source's offering and size | setup tests 01–03 (`vm`, `volume`) | Clone Ready as DATADISK on the pool, RAW; same offering and size as the source; no `cloneOfSnapshot` detail | One new LUN for the clone; source LUN unchanged | positive |
+| 13 | `test_10_reject_disk_offering_with_snapshot` | Pass both `snapshotid` and `diskofferingid` | setup tests 01–03 (`vm`) | Rejected with `Disk Offering ID cannot be passed`; no volume record left | No LUN added to the FlexVol | negative |
+| 14 | `test_11_create_volumes_concurrently_from_snapshot` | Three `createVolume(snapshotid)` requests at the same moment | setup tests 01–03 (`vm`) | All Ready as distinct DATADISK volumes on the pool | Exactly three new LUNs, one per volume | positive |
+| 15 | `test_12_create_volume_after_source_deleted` | Snapshot a second data volume, delete it, then clone from the kept snapshot | setup tests 01–03 (`pool`) | Clone Ready as RAW on the pool | Source LUN removed when the source is deleted; clone has its own LUN | positive |
+| 16 | `test_13_create_volume_from_snapshot_of_clone` | Snapshot a clone, then create a volume from that snapshot | setup tests 01–03 (`vm`, `volume`) | Snapshot of the clone `BackedUp`; new volume Ready as RAW | Own FlexVol snapshot; new volume has its own LUN | positive |
+| 17 | `test_14_reject_create_when_ontap_snapshot_missing` | Delete a snapshot's FlexVol snapshot on ONTAP, then `createVolume` from the CloudStack snapshot | setup tests 01–03 (`vm`) | Request fails; no usable volume record | No LUN added to the FlexVol | negative |
+| 18 | `test_15_reject_create_on_disabled_pool` | Disable the pool; create is rejected; enable it again; the same snapshot then gives a clone | setup tests 01–03 (`vm`) | Rejected while Disabled; clone Ready once the pool is `Up` | No LUN added while Disabled | negative then positive |
+| 19 | `test_16_reject_nonexistent_snapshot` | `createVolume` with a random snapshot UUID | setup tests 01–03 | Rejected as an unknown `snapshotid`; no volume record left | No LUN added | negative |
+| 20 | `test_17_reject_create_on_different_pool` | Create a second pool and disable the suite pool so only the second can be chosen | setup tests 01–03 (`vm`, `volume`) | Rejected; suite pool re-enabled and second pool removed | No LUN added to either pool's FlexVol | negative |
+| 21 | `test_18_reject_create_with_missing_snapshot_metadata` | Delete each required `snapshot_details` row in turn, attempt the create, restore the row | setup tests 01–03 (`vm`) | Each attempt rejected; with all rows restored a clone is created | No LUN added while a row is missing | negative then positive |
+| 22 | `test_19_reject_duplicate_volume_name_from_snapshot` | Create two volumes from one snapshot with the same volume name (the LUN name is built from it) | setup tests 01–03 (`vm`, `volume`) | First volume `Ready`; second create rejected or ends in a failed state; first volume stays `Ready` | One new LUN for the first volume; the failed create adds or removes no LUN | negative |
+| 23 | `test_23_create_root_snapshot_volume_with_larger_offering` | Create a volume from a ROOT snapshot with a disk offering larger than the ROOT disk | setup tests 01–03 (`vm`) | Volume Ready as DATADISK on the test pool; larger offering and size recorded | Clone LUN exists at the larger size and is removed during cleanup | positive |
+| 24 | `test_24_destroy_vm_and_cleanup` | Destroy the VMs, delete the data volume and the pool | test_23 | VMs and volume no longer listed; pool no longer listed | FlexVol and LUNs deleted | cleanup |
+
+---
+## Suite 10b — iSCSI Snapshot to Template
+
+**File:** `iscsi/template/test_snapshot_to_template.py`
+**Class:** `TestOntapIscsiSnapshotToTemplate`
+**Tag:** `iscsi_snapshot_to_template`
+**Total:** 17 tests | **Scope:** dedicated create-template-from-snapshot coverage for ROOT and DATA volume snapshots, including chained template deployment and CloudStack/ONTAP checks. Setup (01–05) and cleanup reuse the same steps. Run this suite in full.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_create_iscsi_pool` | Create the iSCSI primary storage pool on ONTAP | setUpClass | `pool.state == "Up"` | FlexVol `online` | positive |
+| 02 | `test_02_create_ontap_data_volume` | Create a CloudStack data volume on the ONTAP pool | test_01 (`pool`) | Volume listed in `listVolumes` | FlexVol still `online` | positive |
+| 03 | `test_03_deploy_vm` | Deploy a VM whose ROOT disk is on the ONTAP pool | test_02 (`pool`, `volume`) | `vm.state == "Running"`; ROOT on the pool | `cs_tmpl_*` cache LUN seeded | positive |
+| 04 | `test_04_attach_volume_to_vm` | Attach the data volume to the running VM | test_03 (`vm`, `volume`) | `volume.virtualmachineid == vm.id` | LUN-map created for the data volume | positive |
+| 05 | `test_05_open_ssh_and_write_root_data_files` | Open an SSH port forward; write ROOT and DATA marker files | test_04 | SSH login succeeds; both markers read back | FlexVol still `online` | positive |
+| 06 | `test_06_create_template_from_root_snapshot` | Snapshot the running VM root disk, create a template, deploy a VM from it | setup tests 01–05 (`vm`) | Template is Ready; deployed VM has the file; suite VM stays Running; snapshot stays BackedUp | FlexVol snapshot remains; FlexVol LUN set unchanged by the template create | positive |
+| 07 | `test_07_template_from_older_root_snapshot` | Two ROOT snapshots taken in order; template from the older one | setup tests 01–05 (`vm`) | Deployed VM has the older file and not the newer one | Both FlexVol snapshots remain | positive |
+| 08 | `test_08_two_templates_from_two_snapshots` | Two createTemplate calls at the same time, one per snapshot | setup tests 01–05 (`vm`) | Both templates Ready and distinct; both snapshots BackedUp | Both FlexVol snapshots remain; FlexVol LUN set unchanged | positive |
+| 09 | `test_09_delete_template_keeps_snapshot` | Delete the template | setup tests 01–05 (`vm`) | Template gone; snapshot BackedUp | FlexVol snapshot remains | positive |
+| 10 | `test_10_delete_snapshot_keeps_template` | Delete the source snapshot after the template is Ready | setup tests 01–05 (`vm`) | Template still Ready and deploys with the file | FlexVol snapshot removed; template unaffected | positive |
+| 11 | `test_11_template_stores_attributes` | Create with password-enabled and dynamically-scalable set | setup tests 01–05 (`vm`) | Template stores both flags and the suite OS type | Snapshot remains | positive |
+| 12 | `test_12_template_after_vm_expunged` | Snapshot a VM, expunge it, then create the template | setup tests 01–05 (`vm`) | Template Ready; deploys with the file | Snapshot remains | positive |
+| 13 | `test_13_data_snapshot_template_unbootable` | Template from a DATA snapshot; deploy from it | setup tests 01–05 (`vm`, `volume`) | Deploy succeeds and the VM reaches Running; on the KVM host libvirt reports it running and its root disk read counter stays flat and under 8 MiB (no OS loaded); SSH is unreachable | Snapshot remains | negative |
+| 14 | `test_14_reject_missing_template_fields` | createTemplate with an empty name, then with no OS type | setup tests 01–05 (`vm`) | Both calls rejected; no template created | FlexVol LUN set unchanged; snapshot remains | negative |
+| 15 | `test_15_reject_second_template_same_snapshot` | Two createTemplate calls for one snapshot at the same time | setup tests 01–05 (`vm`) | One succeeds and is Ready; the other is rejected with a concurrent or duplicate-state error; the loser is not Ready, no template stays in Creating, the account gains exactly one template, the snapshot returns to BackedUp | Snapshot remains; FlexVol LUN set unchanged | negative |
+| 16 | `test_16_template_chain_preserves_root_not_data` | Create template-1, deploy VM-1, write ROOT and attached DATA markers, create template-2 from VM-1's ROOT snapshot, then deploy VM-2 | setup tests 01–05 (`vm`, `volume`) | VM-1 contains template-1 ROOT data; VM-2 contains VM-1's updated ROOT data; neither deployed VM inherits a DATA disk | Both ROOT snapshots remain; DATA LUN is separate from both templates | positive |
+| 17 | `test_17_destroy_vm_and_cleanup` | Destroy the VM, delete the data volume and the pool | test_16 | VM and volume no longer listed; pool no longer listed | FlexVol and LUNs deleted | cleanup |
+
+---
 ## Suite 11 — NFS3 Template Cache Negative / Boundary
 
 **File:** `nfs3/template/test_template_cache_negative.py`
@@ -334,20 +461,114 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 
 ---
 
+## Suite 13 — NFS3 QoS Offerings
+
+**File:** `nfs3/qos/test_qos_offerings.py` (shared fixtures in `helpers/qos_offerings.py`)
+**Class:** `TestOntapNFS3QosOfferings`
+**Tag:** `nfs3_qos`
+**Total:** 28 tests | **Scope:** QoS policy placement on NFS3 files for disk offerings, compute offerings, root and data disks, and resize. One cluster-scoped pool is created in `setUpClass`. A disk with no IOPS is covered by the NFS3 volume lifecycle test.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_fixed_disk_max_iops_only` | Fixed disk offering with a maximum only. The offering's min IOPS is set to 0 in `disk_offering` after create, because the API rejects a minimum of 0 | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 410 | The file carries `cs_0_to_410_iops_<svm>`; the policy's max throughput is 410 | positive |
+| 02 | `test_02_fixed_disk_min_and_max_iops` | Fixed disk offering with a minimum of 120 and a maximum of 460 | setUpClass (`pool`) | AFF: volume `Ready` with `miniops` 120 and `maxiops` 460. FAS: `createVolume` fails with the FAS minimum-IOPS message | AFF: the file carries `cs_120_to_460_iops_<svm>` with min 120 and max 460. FAS: no `cs_120_to_460_iops_<svm>` policy exists afterwards | positive on AFF, negative on FAS |
+| 03 | `test_03_fixed_disk_min_iops_only` | Fixed disk offering with a minimum of 180 and no maximum | setUpClass (`pool`) | AFF: volume `Ready` with `miniops` 180 and `maxiops` 0. FAS: `createVolume` fails with the FAS minimum-IOPS message | AFF: the file carries `cs_180_to_0_iops_<svm>`. FAS: no `cs_180_to_0_iops_<svm>` policy exists afterwards | positive on AFF, negative on FAS |
+| 04 | `test_04_custom_size_disk_with_fixed_iops` | Custom-size disk offering whose IOPS are fixed on the offering (0 and 470); the volume is created at 1 GB | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 470 | The file carries `cs_0_to_470_iops_<svm>` | positive |
+| 05 | `test_05_custom_iops_disk_max_only` | Custom-IOPS disk offering; `createVolume` passes `miniops` 0 and `maxiops` 480 | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 480 | The file carries `cs_0_to_480_iops_<svm>` | positive |
+| 06 | `test_06_custom_iops_disk_min_and_max` | Custom-IOPS disk offering; `createVolume` passes `miniops` 130 and `maxiops` 490 | setUpClass (`pool`) | AFF: volume `Ready` with `miniops` 130 and `maxiops` 490. FAS: `createVolume` fails with the FAS minimum-IOPS message | AFF: the file carries `cs_130_to_490_iops_<svm>`. FAS: no `cs_130_to_490_iops_<svm>` policy exists afterwards | positive on AFF, negative on FAS |
+| 07 | `test_07_custom_size_and_custom_iops` | Disk offering with both custom size and custom IOPS; `createVolume` passes size 1 GB, `miniops` 0 and `maxiops` 500 | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 500 | The file carries `cs_0_to_500_iops_<svm>` | positive |
+| 08 | `test_08_provisioning_types_keep_iops` | Thin, sparse, and fat disk offerings each keep a max-only policy (511, 512, 513). Each volume is deleted before the next one is created | setUpClass (`pool`) | Each volume reaches `Ready` with its `maxiops` and `miniops` 0 | Each file carries `cs_0_to_<max>_iops_<svm>`; after its volume is deleted that policy is removed | positive |
+| 09 | `test_09_shared_policy_survives_until_last_volume` | Two volumes from the same offering (0 and 610) share one policy until the last volume is deleted | setUpClass (`pool`) | Both volumes reach `Ready` with `maxiops` 610; the second volume is still `Ready` after the first is deleted | Both files carry `cs_0_to_610_iops_<svm>` and `object_count` is at least 2 when ONTAP reports it; the policy survives the first delete and is removed after the second | positive |
+| 10 | `test_10_resize_replaces_qos_policy` | `resizeVolume` onto a disk offering with a higher maximum (415 to 825) | setUpClass (`pool`) | Volume is `Ready` again with `maxiops` 825 | The file switches to `cs_0_to_825_iops_<svm>`; `cs_0_to_415_iops_<svm>` is removed | positive |
+| 11 | `test_11_resize_clears_qos_policy` | `resizeVolume` onto a disk offering that has no IOPS (from 430) | setUpClass (`pool`) | Volume is `Ready` again with `miniops` and `maxiops` 0 | The file has no QoS policy; `cs_0_to_430_iops_<svm>` is removed | positive |
+| 12 | `test_12_reject_disk_offering_min_above_max` | `createDiskOffering` with `miniops` 500 and `maxiops` 100 | setUpClass (`pool`) | `createDiskOffering` fails with `min IOPS must be less than or equal to the max IOPS` | No ONTAP object is involved | negative |
+| 13 | `test_13_reject_disk_offering_min_iops_zero` | `createDiskOffering` with `miniops` 0 and `maxiops` 100 | setUpClass (`pool`) | `createDiskOffering` fails with `min IOPS must be greater than 0` | No ONTAP object is involved | negative |
+| 14 | `test_14_reject_custom_iops_min_above_max` | `createVolume` on a custom-IOPS offering with `miniops` 400 and `maxiops` 100 | setUpClass (`pool`) | `createVolume` fails with `min IOPS must be less than or equal to the max IOPS`; no volume of that name remains | No file is created | negative |
+| 15 | `test_15_reject_pool_iops_capacity` | A minimum above the pool's IOPS capacity is rejected. Creates a second pool with `capacityiops` 100 and requests `miniops` 200. Skipped on FAS, which rejects a minimum earlier | setUpClass (creates and deletes a second pool) | `createVolume` fails with `Insufficient IOPS capacity`; no volume of that name remains; the second pool is deleted afterwards | No `cs_200_to_200_iops_<svm>` policy exists afterwards; the second pool's FlexVol is deleted | negative (skipped on FAS) |
+| 16 | `test_16_fixed_compute_override_qos_disk` | Fixed compute offering plus an override root disk offering with a maximum of 440 (8 GB) | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT file carries `cs_0_to_440_iops_<svm>` | positive |
+| 17 | `test_17_compute_offering_with_its_own_iops` | Compute offering that carries its own maximum of 450 on its implicit disk offering | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT file carries `cs_0_to_450_iops_<svm>` | positive |
+| 18 | `test_18_compute_bound_to_qos_disk` | Compute offering bound to a disk offering with a maximum of 455 (8 GB) | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT file carries `cs_0_to_455_iops_<svm>` | positive |
+| 19 | `test_19_strict_compute_rejects_disk_override` | Strict compute offering bound to one disk offering; deploy with a different override disk offering | setUpClass (`pool`) | `deployVirtualMachine` fails with `errorCode: 431` and `strictly mapped to its disk offering` | No ONTAP object is created for the rejected deploy | negative |
+| 20 | `test_20_custom_compute_with_qos_disk` | Custom compute offering bound to a disk offering with a maximum of 485; deploy details give 1 CPU, 500 MHz, 512 MB | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT file carries `cs_0_to_485_iops_<svm>` | positive |
+| 21 | `test_21_custom_compute_custom_root_disk` | Custom compute offering with a custom-size, custom-IOPS root disk; `rootdisksize` 8 and deploy details `minIops` 0 and `maxIops` 540 | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool with `maxiops` 540 | The ROOT file carries `cs_0_to_540_iops_<svm>` | positive |
+| 22 | `test_22_custom_iops_on_compute_offering` | Fixed compute offering with custom IOPS; deploy details give `minIops` 0 and `maxIops` 530 | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool with `maxiops` 530 | The ROOT file carries `cs_0_to_530_iops_<svm>` | positive |
+| 23 | `test_23_root_without_iops_and_qos_data_disk` | Root disk with no IOPS and an attached data disk with a maximum of 545 | setUpClass (`pool`) | VM reaches `Running`; data volume attaches and is `Ready` with `maxiops` 545 | The ROOT file has no QoS policy; the data file carries `cs_0_to_545_iops_<svm>` | positive |
+| 24 | `test_24_root_and_data_use_different_policies` | Root disk with a maximum of 550 and an attached data disk with a maximum of 560 | setUpClass (`pool`) | VM reaches `Running`; both volumes are `Ready` with their own `maxiops` | The ROOT file carries `cs_0_to_550_iops_<svm>` and the data file carries `cs_0_to_560_iops_<svm>`; the ROOT policy is unchanged after the attach | positive |
+| 25 | `test_25_hypervisor_rate_limits_do_not_create_ontap_policy` | Disk offering with hypervisor read-rate limits (`bytesreadrate` and `iopsreadrate`) and no min/max IOPS | setUpClass (`pool`) | Volume reaches `Ready`; `miniops` and `maxiops` are 0 | The file has no QoS policy | positive |
+| 26 | `test_26_constrained_compute_fixed_iops` | Constrained custom compute offering (1 to 2 CPUs, 512 to 1024 MB, 500 MHz) bound to a disk offering with a maximum of 570; deploy with 2 CPUs and 1024 MB | setUpClass (`pool`) | Offering reports customized, 500 MHz, and the four CPU and memory limits; VM reports 2 CPUs, 500 MHz, 1024 MB; ROOT volume is `Ready` on the pool | The ROOT file carries `cs_0_to_570_iops_<svm>` | positive |
+| 27 | `test_27_constrained_compute_custom_iops` | Constrained custom compute offering bound to a custom-IOPS root disk; deploy with 1 CPU, 768 MB, `minIops` 0 and `maxIops` 580 | setUpClass (`pool`) | Offering reports the same limits; VM reports 1 CPU, 500 MHz, 768 MB; ROOT volume is `Ready` on the pool with `maxiops` 580 | The ROOT file carries `cs_0_to_580_iops_<svm>` | positive |
+| 28 | `test_28_rejected_resize_keeps_original_qos` | A resize the driver rejects keeps the original QoS. Creates a second pool with `capacityiops` 100 and a volume with min 50 and max 500, then resizes it onto a disk offering with min 200. Skipped on FAS, where a minimum IOPS is rejected earlier | setUpClass (creates and deletes a second pool) | `resizeVolume` fails with `Insufficient IOPS capacity`; the volume is `Ready` with `miniops` 50 and `maxiops` 500 | The file still carries `cs_50_to_500_iops_<svm>` with min 50 and max 500; no `cs_200_to_500_iops_<svm>` policy exists; the second pool's FlexVol is deleted afterwards | negative (skipped on FAS) |
+
+> **AFF and FAS:** the suite reads the platform from ONTAP (`OntapRestClient.is_all_flash()`). A minimum IOPS above 0 is applied only on AFF. On FAS the plugin rejects it before ONTAP creates a policy; the API error includes "Minimum IOPS must be 0 for FAS. Only a Maximum IOPS limit is supported", and the test checks that text and the absence of a policy. Policy names follow `cs_<min>_to_<max>_iops_<svm>`, with dots in the SVM name replaced by underscores.
+>
+> **Isolation and cleanup:** each test is independent. `tearDown` destroys the test's VMs and volumes, then removes the ONTAP file and any `cs_` policy with no remaining objects. `tearDownClass` unmounts the pool on the KVM hosts, then force-deletes the pool, the FlexVol, and the export policy.
+
+---
+
+## Suite 14 — iSCSI QoS Offerings
+
+**File:** `iscsi/qos/test_qos_offerings.py` (shared fixtures in `helpers/qos_offerings.py`)
+**Class:** `TestOntapISCSIQosOfferings`
+**Tag:** `iscsi_qos`
+**Total:** 28 tests | **Scope:** QoS policy placement on iSCSI LUNs for disk offerings, compute offerings, root and data disks, and resize. One cluster-scoped pool is created in `setUpClass`. A disk with no IOPS is covered by the iSCSI volume lifecycle test.
+
+| # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
+| --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
+| 01 | `test_01_fixed_disk_max_iops_only` | Fixed disk offering with a maximum only. The offering's min IOPS is set to 0 in `disk_offering` after create, because the API rejects a minimum of 0 | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 410 | The LUN carries `cs_0_to_410_iops_<svm>`; the policy's max throughput is 410 | positive |
+| 02 | `test_02_fixed_disk_min_and_max_iops` | Fixed disk offering with a minimum of 120 and a maximum of 460 | setUpClass (`pool`) | AFF: volume `Ready` with `miniops` 120 and `maxiops` 460. FAS: `createVolume` fails with the FAS minimum-IOPS message | AFF: the LUN carries `cs_120_to_460_iops_<svm>` with min 120 and max 460. FAS: no `cs_120_to_460_iops_<svm>` policy exists afterwards | positive on AFF, negative on FAS |
+| 03 | `test_03_fixed_disk_min_iops_only` | Fixed disk offering with a minimum of 180 and no maximum | setUpClass (`pool`) | AFF: volume `Ready` with `miniops` 180 and `maxiops` 0. FAS: `createVolume` fails with the FAS minimum-IOPS message | AFF: the LUN carries `cs_180_to_0_iops_<svm>`. FAS: no `cs_180_to_0_iops_<svm>` policy exists afterwards | positive on AFF, negative on FAS |
+| 04 | `test_04_custom_size_disk_with_fixed_iops` | Custom-size disk offering whose IOPS are fixed on the offering (0 and 470); the volume is created at 1 GB | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 470 | The LUN carries `cs_0_to_470_iops_<svm>` | positive |
+| 05 | `test_05_custom_iops_disk_max_only` | Custom-IOPS disk offering; `createVolume` passes `miniops` 0 and `maxiops` 480 | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 480 | The LUN carries `cs_0_to_480_iops_<svm>` | positive |
+| 06 | `test_06_custom_iops_disk_min_and_max` | Custom-IOPS disk offering; `createVolume` passes `miniops` 130 and `maxiops` 490 | setUpClass (`pool`) | AFF: volume `Ready` with `miniops` 130 and `maxiops` 490. FAS: `createVolume` fails with the FAS minimum-IOPS message | AFF: the LUN carries `cs_130_to_490_iops_<svm>`. FAS: no `cs_130_to_490_iops_<svm>` policy exists afterwards | positive on AFF, negative on FAS |
+| 07 | `test_07_custom_size_and_custom_iops` | Disk offering with both custom size and custom IOPS; `createVolume` passes size 1 GB, `miniops` 0 and `maxiops` 500 | setUpClass (`pool`) | Volume reaches `Ready` with `miniops` 0 and `maxiops` 500 | The LUN carries `cs_0_to_500_iops_<svm>` | positive |
+| 08 | `test_08_provisioning_types_keep_iops` | Thin, sparse, and fat disk offerings each keep a max-only policy (511, 512, 513). Each volume is deleted before the next one is created | setUpClass (`pool`) | Each volume reaches `Ready` with its `maxiops` and `miniops` 0 | Each LUN carries `cs_0_to_<max>_iops_<svm>`; after its volume is deleted that policy is removed | positive |
+| 09 | `test_09_shared_policy_survives_until_last_volume` | Two volumes from the same offering (0 and 610) share one policy until the last volume is deleted | setUpClass (`pool`) | Both volumes reach `Ready` with `maxiops` 610; the second volume is still `Ready` after the first is deleted | Both LUNs carry `cs_0_to_610_iops_<svm>` and `object_count` is at least 2 when ONTAP reports it; the policy survives the first delete and is removed after the second | positive |
+| 10 | `test_10_resize_replaces_qos_policy` | `resizeVolume` onto a disk offering with a higher maximum (415 to 825) | setUpClass (`pool`) | Volume is `Ready` again with `maxiops` 825 | The LUN switches to `cs_0_to_825_iops_<svm>`; `cs_0_to_415_iops_<svm>` is removed | positive |
+| 11 | `test_11_resize_clears_qos_policy` | `resizeVolume` onto a disk offering that has no IOPS (from 430) | setUpClass (`pool`) | Volume is `Ready` again with `miniops` and `maxiops` 0 | The LUN has no QoS policy; `cs_0_to_430_iops_<svm>` is removed | positive |
+| 12 | `test_12_reject_disk_offering_min_above_max` | `createDiskOffering` with `miniops` 500 and `maxiops` 100 | setUpClass (`pool`) | `createDiskOffering` fails with `min IOPS must be less than or equal to the max IOPS` | No ONTAP object is involved | negative |
+| 13 | `test_13_reject_disk_offering_min_iops_zero` | `createDiskOffering` with `miniops` 0 and `maxiops` 100 | setUpClass (`pool`) | `createDiskOffering` fails with `min IOPS must be greater than 0` | No ONTAP object is involved | negative |
+| 14 | `test_14_reject_custom_iops_min_above_max` | `createVolume` on a custom-IOPS offering with `miniops` 400 and `maxiops` 100 | setUpClass (`pool`) | `createVolume` fails with `min IOPS must be less than or equal to the max IOPS`; no volume of that name remains | No LUN is created | negative |
+| 15 | `test_15_reject_pool_iops_capacity` | A minimum above the pool's IOPS capacity is rejected. Creates a second pool with `capacityiops` 100 and requests `miniops` 200. Skipped on FAS, which rejects a minimum earlier | setUpClass (creates and deletes a second pool) | `createVolume` fails with `Insufficient IOPS capacity`; no volume of that name remains; the second pool is deleted afterwards | No `cs_200_to_200_iops_<svm>` policy exists afterwards; the second pool's FlexVol is deleted | negative (skipped on FAS) |
+| 16 | `test_16_fixed_compute_override_qos_disk` | Fixed compute offering plus an override root disk offering with a maximum of 440 (8 GB) | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT LUN carries `cs_0_to_440_iops_<svm>` | positive |
+| 17 | `test_17_compute_offering_with_its_own_iops` | Compute offering that carries its own maximum of 450 on its implicit disk offering | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT LUN carries `cs_0_to_450_iops_<svm>` | positive |
+| 18 | `test_18_compute_bound_to_qos_disk` | Compute offering bound to a disk offering with a maximum of 455 (8 GB) | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT LUN carries `cs_0_to_455_iops_<svm>` | positive |
+| 19 | `test_19_strict_compute_rejects_disk_override` | Strict compute offering bound to one disk offering; deploy with a different override disk offering | setUpClass (`pool`) | `deployVirtualMachine` fails with `errorCode: 431` and `strictly mapped to its disk offering` | No ONTAP object is created for the rejected deploy | negative |
+| 20 | `test_20_custom_compute_with_qos_disk` | Custom compute offering bound to a disk offering with a maximum of 485; deploy details give 1 CPU, 500 MHz, 512 MB | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool | The ROOT LUN carries `cs_0_to_485_iops_<svm>` | positive |
+| 21 | `test_21_custom_compute_custom_root_disk` | Custom compute offering with a custom-size, custom-IOPS root disk; `rootdisksize` 8 and deploy details `minIops` 0 and `maxIops` 540 | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool with `maxiops` 540 | The ROOT LUN carries `cs_0_to_540_iops_<svm>` | positive |
+| 22 | `test_22_custom_iops_on_compute_offering` | Fixed compute offering with custom IOPS; deploy details give `minIops` 0 and `maxIops` 530 | setUpClass (`pool`) | VM reaches `Running`; ROOT volume is `Ready` on the pool with `maxiops` 530 | The ROOT LUN carries `cs_0_to_530_iops_<svm>` | positive |
+| 23 | `test_23_root_without_iops_and_qos_data_disk` | Root disk with no IOPS and an attached data disk with a maximum of 545 | setUpClass (`pool`) | VM reaches `Running`; data volume attaches and is `Ready` with `maxiops` 545 | The ROOT LUN has no QoS policy; the data LUN carries `cs_0_to_545_iops_<svm>` | positive |
+| 24 | `test_24_root_and_data_use_different_policies` | Root disk with a maximum of 550 and an attached data disk with a maximum of 560 | setUpClass (`pool`) | VM reaches `Running`; both volumes are `Ready` with their own `maxiops` | The ROOT LUN carries `cs_0_to_550_iops_<svm>` and the data LUN carries `cs_0_to_560_iops_<svm>`; the ROOT policy is unchanged after the attach | positive |
+| 25 | `test_25_hypervisor_rate_limits_do_not_create_ontap_policy` | Disk offering with hypervisor read-rate limits (`bytesreadrate` and `iopsreadrate`) and no min/max IOPS | setUpClass (`pool`) | Volume reaches `Ready`; `miniops` and `maxiops` are 0 | The LUN has no QoS policy | positive |
+| 26 | `test_26_constrained_compute_fixed_iops` | Constrained custom compute offering (1 to 2 CPUs, 512 to 1024 MB, 500 MHz) bound to a disk offering with a maximum of 570; deploy with 2 CPUs and 1024 MB | setUpClass (`pool`) | Offering reports customized, 500 MHz, and the four CPU and memory limits; VM reports 2 CPUs, 500 MHz, 1024 MB; ROOT volume is `Ready` on the pool | The ROOT LUN carries `cs_0_to_570_iops_<svm>` | positive |
+| 27 | `test_27_constrained_compute_custom_iops` | Constrained custom compute offering bound to a custom-IOPS root disk; deploy with 1 CPU, 768 MB, `minIops` 0 and `maxIops` 580 | setUpClass (`pool`) | Offering reports the same limits; VM reports 1 CPU, 500 MHz, 768 MB; ROOT volume is `Ready` on the pool with `maxiops` 580 | The ROOT LUN carries `cs_0_to_580_iops_<svm>` | positive |
+| 28 | `test_28_rejected_resize_keeps_original_qos` | A resize the driver rejects keeps the original QoS. Creates a second pool with `capacityiops` 100 and a volume with min 50 and max 500, then resizes it onto a disk offering with min 200. Skipped on FAS, where a minimum IOPS is rejected earlier | setUpClass (creates and deletes a second pool) | `resizeVolume` fails with `Insufficient IOPS capacity`; the volume is `Ready` with `miniops` 50 and `maxiops` 500 | The LUN still carries `cs_50_to_500_iops_<svm>` with min 50 and max 500; no `cs_200_to_500_iops_<svm>` policy exists; the second pool's FlexVol is deleted afterwards | negative (skipped on FAS) |
+
+> **AFF and FAS:** the suite reads the platform from ONTAP (`OntapRestClient.is_all_flash()`). A minimum IOPS above 0 is applied only on AFF. On FAS the plugin rejects it before ONTAP creates a policy; the API error includes "Minimum IOPS must be 0 for FAS. Only a Maximum IOPS limit is supported", and the test checks that text and the absence of a policy. Policy names follow `cs_<min>_to_<max>_iops_<svm>`, with dots in the SVM name replaced by underscores.
+>
+> **Isolation and cleanup:** each test is independent. `tearDown` destroys the test's VMs and volumes, then removes the ONTAP LUN and any `cs_` policy with no remaining objects. `tearDownClass` force-deletes the pool and the FlexVol.
+
+---
+
 ## Cross-suite summary
 
 | Suite | Protocol | Scope | Tests | Status |
 | ------- | --------- | ------- | ------- | -------- |
 | NFS3 Pool Lifecycle | NFS3 | Cluster | 21 | ✅ |
 | NFS3 Pool with Volumes | NFS3 | Cluster | 12 | ✅ |
-| NFS3 Zone-Scoped Pool | NFS3 | Zone | 5 | ✅ |
+| NFS3 Zone-Scoped Pool | NFS3 | Zone | 6 | ✅ |
 | NFS3 Volume Lifecycle | NFS3 | Cluster | 5 | ✅ |
+| NFS3 QoS Offerings | NFS3 | Cluster | 28 | 🆕 |
 | NFS3 VM + Volume Attach | NFS3 | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation |
+| NFS3 Snapshot to Volume | NFS3 | Cluster | 23 | ✅ |
+| NFS3 Snapshot to Template | NFS3 | Cluster | 17 | ✅ |
 | NFS3 Template Cache Negative | NFS3 | Cluster | 3 | 🆕 |
 | iSCSI Pool Lifecycle | iSCSI | Cluster | 21 | ✅ |
 | iSCSI Pool with Volumes | iSCSI | Cluster | 13 | ✅ |
-| iSCSI Zone-Scoped Pool | iSCSI | Zone | 5 | ✅ |
+| iSCSI Zone-Scoped Pool | iSCSI | Zone | 6 | ✅ |
 | iSCSI Volume Lifecycle | iSCSI | Cluster | 5 | ✅ |
+| iSCSI QoS Offerings | iSCSI | Cluster | 28 | 🆕 |
 | iSCSI VM + Volume Attach | iSCSI | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation; detach limitation |
+| iSCSI Snapshot to Volume | iSCSI | Cluster | 24 | ✅ |
+| iSCSI Snapshot to Template | iSCSI | Cluster | 17 | ✅ |
 | iSCSI Template Cache Negative | iSCSI | Cluster | 3 | 🆕 |
-| **Total** | | | **151** | **Resize and snapshot cases pending lab validation** |
+| **Total** | | | **290** | **Dedicated snapshot-to-volume and snapshot-to-template suites passed; resize and VM-suite snapshot cases pending lab validation** |

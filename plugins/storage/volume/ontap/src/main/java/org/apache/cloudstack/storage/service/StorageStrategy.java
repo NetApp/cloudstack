@@ -970,7 +970,11 @@ public abstract class StorageStrategy {
      * Grows an existing backend object to {@code sizeInBytes}.
      *
      * <p>Needed after cloning a cached template, because a clone inherits the size of its source
-     * while the service offering may ask for a larger disk.</p>
+     * while the disk offering may ask for a larger disk. The volume row already holds that
+     * offering size, so a clone sets {@link org.apache.cloudstack.storage.service.model.CloudStackVolume#setCurrentSize}
+     * to the cloned file's virtual size before this call. NFS uses that value as the current
+     * size. A normal resize leaves it unset and the volume row still holds the current size.
+     * iSCSI resizes the LUN to {@code sizeInBytes}.</p>
      *
      * <p>When the request already carries a QoS policy on the LUN or file, that policy is applied
      * as part of this resize. iSCSI sends one LUN update with the new size and the policy.
@@ -1056,9 +1060,8 @@ public abstract class StorageStrategy {
      *     //TODO  for NFS 3.0 and NFS 4.1 protocols (e.g., export rule management)
      *     //TODO  for Nvme/TCP and Nvme/FC protocols
      * @param values map including SVM name, LUN name, and igroup name (for SAN) or equivalent for NAS
-     * @return String containing logical unit number for the new/existing mapping (SAN) or relevant info for NAS
      */
-    abstract public String enableLogicalAccess(Map<String,String> values);
+    abstract public void enableLogicalAccess(Map<String,String> values);
 
     /**
      * Method encapsulates the behavior based on the opted protocol in subclasses
@@ -1071,9 +1074,9 @@ public abstract class StorageStrategy {
      * Method encapsulates the behavior based on the opted protocol in subclasses
      *     lunMap lookup for iSCSI/FC protocols (GET-only, no side-effects)
      * @param values map with SVM name, LUN name, and igroup name (for SAN) or equivalent for NAS
-     * @return String containing logical unit number if mapping exists; otherwise null
+     * @return true if the mapping exists; otherwise false
      */
-    abstract public String getLogicalAccess(Map<String, String> values);
+    abstract public boolean getLogicalAccess(Map<String, String> values);
 
     // ── FlexVolume Snapshot accessors ────────────────────────────────────────
 

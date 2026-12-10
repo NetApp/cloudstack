@@ -204,7 +204,7 @@ def _list_pools_in_zone(api_client, zone_id):
 def _delete_volumes_on_pool(api_client, pool_id):
     cmd = listVolumesAPI.listVolumesCmd()
     cmd.listall = True
-    cmd.storagepoolid = pool_id
+    cmd.storageid = pool_id
     volumes = api_client.listVolumes(cmd) or []
     for vol in volumes:
         try:

@@ -134,11 +134,10 @@ class TestData:
 # iSCSI path helpers
 # ---------------------------------------------------------------------------
 
-def _igroup_name(svm_name, host_name):
-    """Mirror OntapStorageUtils.getIgroupName: cs_{svmName}_{sanitizedHostName}"""
-    short = host_name.split(".")[0]
-    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", short)
-    return "cs_%s_%s" % (svm_name, sanitized)
+def _igroup_name(svm_name, host_uuid):
+    """Mirror OntapStorageUtils.getIgroupName: cs_{hostUuid}_{svmName}"""
+    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", str(host_uuid))
+    return ("cs_%s_%s" % (sanitized, svm_name))[:96]
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +175,8 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = iscsi_cfg.get("storagePoolTags", "ontap-iscsi")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
@@ -230,7 +231,9 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
         Verifies:
           - pool.state is Up
           - createVolume returns a non-None volume object
+          - CloudStack miniops and maxiops are 0
           - ONTAP: at least one LUN exists in the pool's FlexVol
+          - ONTAP: that LUN has no qos_policy
         """
         pool = self._create_pool()
         self.__class__.pool = pool
@@ -250,6 +253,10 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
             len(luns) > 0,
             "No LUNs found in ONTAP FlexVol '%s' after volume creation" % pool.name
         )
+
+        # The suite disk offering has no IOPS. list_luns_in_volume does not
+        # return qos_policy, so read the LUN and require none.
+        self._assert_volume_has_no_qos(vol, pool.name, "ISCSI")
 
     # ------------------------------------------------------------------
     # Step 02 - Delete volume; LUN must be removed from ONTAP
@@ -406,10 +413,10 @@ class TestOntapISCSIVolumeLifecycle(OntapTestBase):
 
         # ONTAP: igroups for each cluster host must be deleted
         for host in self.cluster_hosts:
-            iqn = getattr(host, "storageurl", None) or getattr(host, "StorageUrl", None)
+            iqn = self.host_iqn(host)
             if not iqn or not iqn.startswith("iqn."):
                 continue
-            igroup_name = _igroup_name(self.svm_name, host.name)
+            igroup_name = _igroup_name(self.svm_name, host.id)
             igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
             self.assertIsNone(
                 igroup,

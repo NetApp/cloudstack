@@ -164,11 +164,10 @@ class TestData:
 # iSCSI path helpers
 # ---------------------------------------------------------------------------
 
-def _igroup_name(svm_name, host_name):
-    """Mirror OntapStorageUtils.getIgroupName: cs_{svmName}_{sanitizedHostName}"""
-    short = host_name.split(".")[0]
-    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", short)
-    return "cs_%s_%s" % (svm_name, sanitized)
+def _igroup_name(svm_name, host_uuid):
+    """Mirror OntapStorageUtils.getIgroupName: cs_{hostUuid}_{svmName}"""
+    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", str(host_uuid))
+    return ("cs_%s_%s" % (sanitized, svm_name))[:96]
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +210,8 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = iscsi_cfg.get("storagePoolTags", "ontap-iscsi")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
@@ -453,6 +454,17 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
     # Step 01 - reject create when no aggregate space
     # ------------------------------------------------------------------
 
+    def _assert_igroup_unchanged(self, host, igroup_name, when):
+        """The igroup exists exactly when it did after pool creation."""
+        exists = self.ontap.get_igroup(
+            self.svm_name, igroup_name
+        ) is not None
+        baseline = getattr(self.__class__, "_igroup_baseline", {})
+        self.assertEqual(
+            exists, baseline.get(host.id, False),
+            "ONTAP igroup '%s' existence changed %s" % (igroup_name, when),
+        )
+
     @attr(tags=["iscsi_workflow"], required_hardware=True)
     def test_01_reject_create_when_no_aggregate_space(self):
         """
@@ -583,25 +595,16 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "ONTAP FlexVol should be 'online', got '%s'" % ontap_vol.get("state")
         )
 
-        # ONTAP: igroup must exist for each cluster host that has an IQN
+        # ONTAP: the plugin creates a host igroup lazily, the first time a
+        # LUN is mapped to that host (grantAccess), not when the pool is
+        # created. Record which igroups exist now; the resize, disable and
+        # maintenance steps must leave this state unchanged.
+        self.__class__._igroup_baseline = {}
         for host in self.cluster_hosts:
-            iqn = getattr(host, "storageurl", None) or getattr(host, "StorageUrl", None)
-            if not iqn or not iqn.startswith("iqn."):
-                continue  # host not iSCSI-enabled; skip igroup check for it
-            igroup_name = _igroup_name(self.svm_name, host.name)
-            igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
-            self.assertIsNotNone(
-                igroup,
-                "ONTAP igroup '%s' not found for host '%s'" % (igroup_name, host.name)
+            igroup = self.ontap.get_igroup(
+                self.svm_name, _igroup_name(self.svm_name, host.id)
             )
-            initiator_names = [
-                i.get("name", "") for i in igroup.get("initiators", [])
-            ]
-            self.assertIn(
-                iqn, initiator_names,
-                "Host IQN '%s' not in igroup '%s' initiators: %s"
-                % (iqn, igroup_name, initiator_names)
-            )
+            self.__class__._igroup_baseline[host.id] = igroup is not None
 
         # Capacity reporting
         self._assert_pool_capacity(pool, "pool-created")
@@ -704,15 +707,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         for host in self.cluster_hosts:
             iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
+                self.host_iqn(host)
             )
             if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.name)
-                self.assertIsNotNone(
-                    self.ontap.get_igroup(self.svm_name, igroup_name),
-                    "ONTAP igroup '%s' disappeared after increase" % igroup_name,
-                )
+                igroup_name = _igroup_name(self.svm_name, host.id)
+                self._assert_igroup_unchanged(host, igroup_name, "after increase")
 
 
     # ------------------------------------------------------------------
@@ -783,16 +782,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
         for host in self.cluster_hosts:
             iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
+                self.host_iqn(host)
             )
             if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.name)
-                self.assertIsNotNone(
-                    self.ontap.get_igroup(self.svm_name, igroup_name),
-                    "ONTAP igroup '%s' disappeared after a rejected "
-                    "over-max grow" % igroup_name,
-                )
+                igroup_name = _igroup_name(self.svm_name, host.id)
+                self._assert_igroup_unchanged(host, igroup_name, "after a rejected over-max grow")
 
 
     # ------------------------------------------------------------------
@@ -827,16 +821,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         for host in self.cluster_hosts:
             iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
+                self.host_iqn(host)
             )
             if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.name)
-                self.assertIsNotNone(
-                    self.ontap.get_igroup(self.svm_name, igroup_name),
-                    "ONTAP igroup '%s' disappeared after safe shrink"
-                    % igroup_name,
-                )
+                igroup_name = _igroup_name(self.svm_name, host.id)
+                self._assert_igroup_unchanged(host, igroup_name, "after safe shrink")
 
 
     # ------------------------------------------------------------------
@@ -930,16 +919,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         for host in self.cluster_hosts:
             iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
+                self.host_iqn(host)
             )
             if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.name)
-                self.assertIsNotNone(
-                    self.ontap.get_igroup(self.svm_name, igroup_name),
-                    "ONTAP igroup '%s' disappeared during disabled resize"
-                    % igroup_name,
-                )
+                igroup_name = _igroup_name(self.svm_name, host.id)
+                self._assert_igroup_unchanged(host, igroup_name, "during disabled resize")
 
 
     # ------------------------------------------------------------------
@@ -1061,16 +1045,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         for host in self.cluster_hosts:
             iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
+                self.host_iqn(host)
             )
             if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.name)
-                self.assertIsNotNone(
-                    self.ontap.get_igroup(self.svm_name, igroup_name),
-                    "ONTAP igroup '%s' disappeared during maintenance resize"
-                    % igroup_name,
-                )
+                igroup_name = _igroup_name(self.svm_name, host.id)
+                self._assert_igroup_unchanged(host, igroup_name, "during maintenance resize")
 
 
     # ------------------------------------------------------------------
@@ -1135,10 +1114,10 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         # ONTAP: igroups for each cluster host must be deleted
         for host in self.cluster_hosts:
-            iqn = getattr(host, "storageurl", None) or getattr(host, "StorageUrl", None)
+            iqn = self.host_iqn(host)
             if not iqn or not iqn.startswith("iqn."):
                 continue
-            igroup_name = _igroup_name(self.svm_name, host.name)
+            igroup_name = _igroup_name(self.svm_name, host.id)
             igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
             self.assertIsNone(
                 igroup,
@@ -1322,11 +1301,10 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         for host in self.cluster_hosts:
             iqn = (
-                getattr(host, "storageurl", None)
-                or getattr(host, "StorageUrl", None)
+                self.host_iqn(host)
             )
             if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.name)
+                igroup_name = _igroup_name(self.svm_name, host.id)
                 self.assertIsNotNone(
                     self.ontap.get_igroup(self.svm_name, igroup_name),
                     "ONTAP igroup '%s' disappeared after volume attach"
@@ -1600,10 +1578,10 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         # ONTAP: igroups for each cluster host must be deleted
         for host in self.cluster_hosts:
-            iqn = getattr(host, "storageurl", None) or getattr(host, "StorageUrl", None)
+            iqn = self.host_iqn(host)
             if not iqn or not iqn.startswith("iqn."):
                 continue
-            igroup_name = _igroup_name(self.svm_name, host.name)
+            igroup_name = _igroup_name(self.svm_name, host.id)
             igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
             self.assertIsNone(
                 igroup,

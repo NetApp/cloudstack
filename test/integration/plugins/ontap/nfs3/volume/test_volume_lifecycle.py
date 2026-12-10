@@ -164,6 +164,8 @@ class TestOntapNFS3VolumeLifecycle(OntapTestBase):
         provider = pool_cfg.get("storagePoolProvider", "NetApp ONTAP")
         tags = nfs3_cfg.get("storagePoolTags", "ontap-nfs3")
         capacitybytes = pool_cfg.get("capacitybytes", None)
+        if capacitybytes is not None:
+            capacitybytes = int(capacitybytes)
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
@@ -228,8 +230,10 @@ class TestOntapNFS3VolumeLifecycle(OntapTestBase):
         Verifies:
           - pool.state is Up
           - createVolume returns a non-None volume object
+          - CloudStack miniops and maxiops are 0
           - ONTAP: FlexVol remains online after volume allocation
           - ONTAP: export policy still present
+          - ONTAP: the volume file has no qos_policy
         """
         pool = self._create_pool()
         self.__class__.pool = pool
@@ -263,6 +267,10 @@ class TestOntapNFS3VolumeLifecycle(OntapTestBase):
             policy,
             "Export policy '%s' should exist after volume creation" % ep_name
         )
+
+        # The suite disk offering has no IOPS. The qcow2 file must not
+        # carry an ONTAP QoS policy. FlexVol and export-policy checks do not.
+        self._assert_volume_has_no_qos(vol, pool.name, "NFS3")
 
     # ------------------------------------------------------------------
     # Step 02 - Delete volume; FlexVol must remain untouched
