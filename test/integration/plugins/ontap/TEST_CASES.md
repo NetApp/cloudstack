@@ -134,7 +134,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 **File:** `nfs3/instance/test_vm_volume_attach.py`
 **Class:** `TestOntapVMVolumeAttach`
 **Tag:** `vm_volume_workflow`
-**Total:** 29 tests | **Scope:** end-to-end — NFS3 pool, data volume resize, running VM (ROOT on the ONTAP pool via a tagged compute offering), primary template cache seed / reuse / survive VM delete, attach/detach, guest SSH, volume snapshots, and VM snapshots. Guest login uses `guest_ssh.py` (paramiko) against the CentOS 5.5 template.
+**Total:** 33 tests | **Scope:** end-to-end — NFS3 pool, data volume resize, running VM (ROOT on the ONTAP pool via a tagged compute offering), primary template cache seed / reuse / survive VM delete, attach/detach, guest SSH, volume snapshots, VM snapshots, and VM-snapshot edge cases (memory-snapshot rejection and a VM spanning two FlexVols via the temporary consistency-group flow). Guest login uses `guest_ssh.py` (paramiko) against the CentOS 5.5 template.
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
@@ -163,7 +163,11 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | 21 | `test_21_concurrent_vm_snapshots_two_vms` | VMS-54: VM snapshots of both VMs at the same time | test_20 | Both VM snapshots `Ready` | Two new FlexVol snapshots | positive |
 | 22 | `test_22_concurrent_volume_snapshot_and_revert` | Volume snapshot of VM-A's ROOT while VM-B's ROOT reverts | test_21 | Snapshot `BackedUp` and revert both finish (retried on error 530) | New FlexVol snapshot for the volume snapshot | positive |
 | 23 | `test_23_concurrent_vm_snapshot_and_revert` | VM snapshot of VM-A while VM-B reverts to its VM snapshot | test_22 | Both operations finish; VM-A snapshot `Ready` | New FlexVol snapshot for VM-A | positive |
-| 24 | `test_24_detach_volume_from_vm` | Hot-detach the ONTAP volume from the running VM (TDS Detach NFS3) | test_23 (`vm`, `volume`) | `volume.virtualmachineid` cleared; `volume.state == "Ready"` | FlexVol still `online`; data file **still present** (NFS3: file persists until `deleteVolume`, not on detach) | positive |
+| 23a | `test_23a_memory_vm_snapshot_accepted` | `snapshotmemory=true` VM snapshot request — accepted via fallback strategy; create and delete immediately | test_23 | VM snapshot created and deleted; VM-A stays `Running` | No ONTAP FlexVol snapshot validation (fallback path) | positive |
+| 23b | `test_23b_vm_snapshot_spans_two_flexvols_uses_temporary_cg` | Create a second FlexVol (own pool) and hot-attach a data volume placed on it directly so VM-A spans two FlexVols, then take a VM snapshot of VM-A — exercises `OntapVMSnapshotStrategy`'s temporary consistency-group two-phase flow (kept for test_23c/23d) | test_23a | Second pool `Up`; volume attaches to VM-A; VM snapshot `Ready`; VM-A stays `Running` | Second FlexVol `online`, distinct from the main pool's; one new FlexVol snapshot per pool; temporary CG `cs-temp-cg-<id>` no longer exists | positive |
+| 23c | `test_23c_revert_multi_flexvol_vm_snapshot` | Revert to the test_23b snapshot | test_23b | Guest ROOT and DATA markers restored to the before-snapshot value | Both FlexVols' snapshots survive the revert | positive |
+| 23d | `test_23d_delete_multi_flexvol_vm_snapshot` | Delete the test_23b snapshot while VM-A is running; tear down the second pool and volume | test_23b, test_23c | VM snapshot no longer listed; VM-A stays `Running`; second volume detached and deleted; second pool deleted | Both FlexVols' snapshots removed | positive |
+| 24 | `test_24_detach_volume_from_vm` | Hot-detach the ONTAP volume from the running VM (TDS Detach NFS3) | test_23d (`vm`, `volume`) | `volume.virtualmachineid` cleared; `volume.state == "Ready"` | FlexVol still `online`; data file **still present** (NFS3: file persists until `deleteVolume`, not on detach) | positive |
 | 25 | `test_25_grow_detached_volume` | Grow the detached, materialized data volume | test_24 | API and DB size equal target | qcow2 virtual size equals target | positive |
 | 26 | `test_26_destroy_vm_with_vm_snapshot` | VMS-38: expunge VM-B while it still has a VM snapshot | test_19 (VM-B) | VM-B no longer listed | VM-B's FlexVol snapshot removed | positive |
 | 27 | `test_27_destroy_vm_and_cleanup` | Destroy VM (expunge), delete volume, enter maintenance, force-delete pool | test_25, test_26 | VM no longer listed; spool_ref still Ready after VM expunge; volume no longer listed; pool no longer listed | Cache file present after VM expunge; FlexVol deleted; export policy deleted | cleanup |
@@ -268,7 +272,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 **File:** `iscsi/instance/test_vm_volume_attach.py`
 **Class:** `TestOntapVMVolumeAttachISCSI`
 **Tag:** `iscsi_vm_workflow`
-**Total:** 29 tests | **Scope:** end-to-end — iSCSI pool, data volume resize (LUN), running VM (ROOT on the ONTAP pool via a tagged compute offering), `cs_tmpl_<templateId>` LUN cache seed / reuse / survive VM delete, attach/stop/start/detach, guest SSH, volume snapshots, and VM snapshots. LUN-map checks are limited to the data volume's LUN. Guest login uses `guest_ssh.py` (paramiko) against the CentOS 5.5 template.
+**Total:** 33 tests | **Scope:** end-to-end — iSCSI pool, data volume resize (LUN), running VM (ROOT on the ONTAP pool via a tagged compute offering), `cs_tmpl_<templateId>` LUN cache seed / reuse / survive VM delete, attach/stop/start/detach, guest SSH, volume snapshots, VM snapshots, and VM-snapshot edge cases (memory-snapshot rejection and a VM spanning two FlexVols via the temporary consistency-group flow). LUN-map checks are limited to the data volume's LUN. Guest login uses `guest_ssh.py` (paramiko) against the CentOS 5.5 template.
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
@@ -297,7 +301,11 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | 21 | `test_21_concurrent_vm_snapshots_two_vms` | VMS-55: VM snapshots of both VMs at the same time | test_20 | Both VM snapshots `Ready` | Two new FlexVol snapshots | positive |
 | 22 | `test_22_concurrent_volume_snapshot_and_revert` | Volume snapshot of VM-A's ROOT while VM-B's ROOT reverts | test_21 | Snapshot `BackedUp` and revert both finish (retried on error 530) | New FlexVol snapshot for the volume snapshot | positive |
 | 23 | `test_23_concurrent_vm_snapshot_and_revert` | VM snapshot of VM-A while VM-B reverts to its VM snapshot | test_22 | Both operations finish; VM-A snapshot `Ready` | New FlexVol snapshot for VM-A | positive |
-| 24 | `test_24_detach_volume_from_vm` | Hot-detach the iSCSI volume from the running VM (TDS Detach iSCSI) | test_23 (`vm`, `volume`) | `volume.virtualmachineid` cleared | 0 LUN-maps for the data LUN; LUN still in FlexVol | positive ⚠️ |
+| 23a | `test_23a_memory_vm_snapshot_rejected` | `snapshotmemory=true` VM snapshot request — rejected for ONTAP managed storage | test_23 | `createVMSnapshot` fails with ONTAP memory-snapshot unsupported error; no new VM snapshot; VM-A stays `Running` | No new ONTAP FlexVol snapshot | negative |
+| 23b | `test_23b_vm_snapshot_spans_two_flexvols_uses_temporary_cg` | Create a second FlexVol (own pool) and hot-attach a data volume placed on it directly so VM-A spans two FlexVols, then take a VM snapshot of VM-A — exercises `OntapVMSnapshotStrategy`'s temporary consistency-group two-phase flow (kept for test_23c/23d) | test_23a | Second pool `Up`; volume attaches to VM-A; VM snapshot `Ready`; VM-A stays `Running` | Second FlexVol `online`, distinct from the main pool's; one new FlexVol snapshot per pool; temporary CG `cs-temp-cg-<id>` no longer exists | positive |
+| 23c | `test_23c_revert_multi_flexvol_vm_snapshot` | Revert to the test_23b snapshot | test_23b | Guest ROOT and DATA markers restored to the before-snapshot value | Both FlexVols' snapshots survive the revert | positive |
+| 23d | `test_23d_delete_multi_flexvol_vm_snapshot` | Delete the test_23b snapshot while VM-A is running; tear down the second pool and volume | test_23b, test_23c | VM snapshot no longer listed; VM-A stays `Running`; second volume detached and deleted; second pool deleted | Both FlexVols' snapshots removed | positive |
+| 24 | `test_24_detach_volume_from_vm` | Hot-detach the iSCSI volume from the running VM (TDS Detach iSCSI) | test_23d (`vm`, `volume`) | `volume.virtualmachineid` cleared | 0 LUN-maps for the data LUN; LUN still in FlexVol | positive ⚠️ |
 | 25 | `test_25_grow_detached_volume` | Grow the detached, materialized data volume | test_24 | API and DB size equal target | LUN `space.size` equals target | positive |
 | 26 | `test_26_destroy_vm_with_vm_snapshot` | Expunge VM-B while it still has a VM snapshot | test_19 (VM-B) | VM-B no longer listed | VM-B ROOT LUN gone; `cs_tmpl_*` still present | positive |
 | 27 | `test_27_destroy_vm_and_cleanup` | Destroy VM (expunge), delete volume, enter maintenance, delete pool | test_25, test_26 | VM gone; spool_ref still Ready after VM expunge; volume gone; pool gone | `cs_tmpl_*` present after VM expunge; FlexVol deleted; all LUNs and igroups deleted | cleanup |
@@ -433,13 +441,13 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | NFS3 Zone-Scoped Pool | NFS3 | Zone | 6 | ✅ |
 | NFS3 Volume Lifecycle | NFS3 | Cluster | 5 | ✅ |
 | NFS3 QoS Offerings | NFS3 | Cluster | 28 | 🆕 |
-| NFS3 VM + Volume Attach | NFS3 | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation |
+| NFS3 VM + Volume Attach | NFS3 | Cluster | 33 | ⏳ resize and snapshot cases pending lab validation |
 | NFS3 Template Cache Negative | NFS3 | Cluster | 3 | 🆕 |
 | iSCSI Pool Lifecycle | iSCSI | Cluster | 21 | ✅ |
 | iSCSI Pool with Volumes | iSCSI | Cluster | 13 | ✅ |
 | iSCSI Zone-Scoped Pool | iSCSI | Zone | 6 | ✅ |
 | iSCSI Volume Lifecycle | iSCSI | Cluster | 5 | ✅ |
 | iSCSI QoS Offerings | iSCSI | Cluster | 28 | 🆕 |
-| iSCSI VM + Volume Attach | iSCSI | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation; detach limitation |
+| iSCSI VM + Volume Attach | iSCSI | Cluster | 33 | ⏳ resize and snapshot cases pending lab validation; detach limitation |
 | iSCSI Template Cache Negative | iSCSI | Cluster | 3 | 🆕 |
-| **Total** | | | **209** | **Resize and snapshot cases pending lab validation** |
+| **Total** | | | **217** | **Resize and snapshot cases pending lab validation** |

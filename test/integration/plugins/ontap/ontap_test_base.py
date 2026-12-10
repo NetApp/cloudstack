@@ -1057,6 +1057,26 @@ class OntapRestClient:
             return []
         return list(data.get("records", []) or [])
 
+    # -- Consistency-group helpers (temporary CG used by multi-FlexVol VM
+    # snapshots; see OntapVMSnapshotStrategy.createVmSnapshotsViaTemporaryCg)
+
+    def get_consistency_group(self, name):
+        """Return the ONTAP consistency-group record for *name*, or None.
+
+        The plugin creates one of these as a transaction boundary whenever a
+        VM snapshot spans more than one FlexVolume, then deletes it right
+        after the two-phase (start/commit) snapshot completes. A lingering
+        record after the VM snapshot call returns means the cleanup step
+        failed to run.
+        """
+        try:
+            data = self._get("/application/consistency-groups",
+                             params={"name": name, "fields": "name,uuid,svm"})
+        except Exception:
+            return None
+        records = data.get("records", [])
+        return records[0] if records else None
+
 
 # Invalid createStoragePool capacitybytes values.
 # (label, value, alternative fragment groups; any one group may match)
@@ -2819,7 +2839,32 @@ class OntapTestBase(cloudstackTestCase):
         return int(rows[0][0])
 
     def _delete_pool(self, pool_id, forced=False):
-        """Issue deleteStoragePool for the given pool id."""
+        """Issue deleteStoragePool for the given pool id.
+
+        CloudStack requires a primary storage pool to be in Maintenance state
+        before it can be deleted. Some suites call this helper directly for
+        cleanup and expect it to "do the right thing" (enter Maintenance and
+        then delete), rather than failing with error 431.
+        """
+        # Best-effort: enter Maintenance first (required for deleteStoragePool).
+        try:
+            pools = list_storage_pools(self.apiClient, id=pool_id) or []
+            state = pools[0].state if pools else None
+            if state != "Maintenance":
+                mc = enableStorageMaintenance.enableStorageMaintenanceCmd()
+                mc.id = pool_id
+                self.apiClient.enableStorageMaintenance(mc)
+                deadline = time.time() + 120
+                while time.time() < deadline:
+                    pools = list_storage_pools(self.apiClient, id=pool_id) or []
+                    if pools and pools[0].state == "Maintenance":
+                        break
+                    time.sleep(5)
+        except Exception:
+            # If maintenance cannot be entered (already deleting, missing pool,
+            # etc.), deletion attempt below will surface the real failure.
+            pass
+
         cmd = deleteStoragePoolAPI.deleteStoragePoolCmd()
         cmd.id = pool_id
         if forced:
