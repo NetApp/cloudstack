@@ -1792,36 +1792,59 @@ class TestOntapVMVolumeAttachISCSI(OntapTestBase):
         self._assert_marker(a1, msg="VM-A during VM-B revert")
 
     # ------------------------------------------------------------------
-    # Step 23a - Memory VM snapshot is accepted (fallback strategy) and cleaned up
+    # Step 23a - Memory VM snapshot is rejected for ONTAP managed storage
     # ------------------------------------------------------------------
 
     @attr(tags=[TAG], required_hardware=True)
-    def test_23a_memory_vm_snapshot_accepted(self):
+    def test_23a_memory_vm_snapshot_rejected(self):
         """
-        VMS behavior note: memory VM snapshots (DiskAndMemory) are not
-        supported by the ONTAP strategy itself (ONTAP FlexVol snapshots are
-        disk-only). Some environments can fall back to a default hypervisor-
-        based VM snapshot strategy and allow snapshotmemory=true.
+        VMS edge case: memory VM snapshots (snapshotmemory=true) are not
+        supported for VMs on ONTAP managed storage (ONTAP FlexVol snapshots
+        are disk-only / crash-consistent).
 
-        This test asserts that a snapshotmemory=true request succeeds, and
-        then cleans it up immediately so later steps are not blocked by the
-        presence of instance snapshots.
+        Verifies:
+          - createVMSnapshot with snapshotmemory=true fails with the ONTAP
+            managed storage memory-snapshot error message
+          - No new CloudStack VM snapshot or ONTAP FlexVol snapshot is created
+          - VM-A remains Running
         """
-        # Guest SSH is not required for this behavior check.
+        # Guest SSH is not required for this negative check.
         vm = self._require_snapshot_vm(ssh=False)
 
-        snap = VmSnapshot.create(
-            self.apiClient, vm.id, snapshotmemory="true",
-            name="ontap_mem_%d" % random.randint(0, 999999))
-        self.assertIsNotNone(snap, "createVMSnapshot returned None")
-        self.assertIsNotNone(getattr(snap, "id", None), "VM snapshot has no id")
-        self.assertEqual(
-            self._vm_state(vm.id), "Running",
-            "VM should remain Running after VM snapshot create"
+        before_vm_snaps = {s.id for s in self._vm_snapshots_of(vm.id)}
+        before_ontap_snaps = self._ontap_snap_names()
+
+        with self.assertRaises(Exception) as ctx:
+            VmSnapshot.create(
+                self.apiClient, vm.id, snapshotmemory="true",
+                name="ontap_mem_%d" % random.randint(0, 999999))
+
+        err = str(ctx.exception)
+        self.assertIn(
+            "Memory snapshots (snapshotmemory=true) are not supported for VMs on ONTAP managed storage",
+            err,
+            "Memory VM snapshot failed with an unexpected error: %s" % err,
+        )
+        self.assertIn(
+            "Please use snapshotmemory=false for disk-only snapshots.",
+            err,
+            "Memory VM snapshot error missing disk-only guidance: %s" % err,
         )
 
-        # Always clean up: any instance snapshot blocks later attachVolume calls.
-        delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(self.apiClient, snap.id))
+        after_vm_snaps = {s.id for s in self._vm_snapshots_of(vm.id)}
+        self.assertEqual(
+            after_vm_snaps, before_vm_snaps,
+            "Rejected memory VM snapshot should not leave a new VM snapshot behind",
+        )
+        after_ontap_snaps = self._ontap_snap_names()
+        self.assertEqual(
+            after_ontap_snaps, before_ontap_snaps,
+            "Rejected memory VM snapshot should not create a new ONTAP FlexVol snapshot",
+        )
+        self.assertEqual(
+            self._vm_state(vm.id), "Running",
+            "VM should remain Running after rejected memory VM snapshot",
+        )
 
     # ------------------------------------------------------------------
     # Step 23b - VM snapshot spans two FlexVols: temporary CG two-phase flow
