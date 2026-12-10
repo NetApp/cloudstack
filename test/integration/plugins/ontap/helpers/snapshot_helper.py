@@ -1302,25 +1302,18 @@ class OntapSnapshotBase(OntapTestBase):
             time.sleep(interval)
         self.fail("Async job %s did not finish within %ds" % (job_id, timeout))
 
-    def _delete_volume_snapshot_with_retry(self, snap_id, attempts=10, pause=20):
-        """Ask CloudStack to delete a volume snapshot, retrying while ONTAP holds it locked."""
-        def delete_once():
+    def _delete_volume_snapshot_with_retry(self, snap_id, attempts=6, pause=15):
+        """Ask CloudStack to delete a volume snapshot, retrying while it refuses."""
+        for attempt in range(1, attempts + 1):
             try:
-                return Snapshot({"id": snap_id}).delete(self.apiClient)
-            except Exception:
-                # The storage scavenger can complete a locked snapshot deletion
-                # between API retries.  Treat an absent/Destroyed snapshot as
-                # idempotent success instead of retrying an already-finished delete.
-                if not self._volume_snapshot_listed(snap_id):
-                    logger.info(
-                        "Volume snapshot %s was deleted asynchronously while "
-                        "the delete API reported failure", snap_id)
-                    return None
-                raise
-
-        delete_with_lock_retry(
-            delete_once,
-            attempts=attempts, pause=pause)
+                Snapshot({"id": snap_id}).delete(self.apiClient)
+                return
+            except Exception as exc:
+                if attempt == attempts:
+                    raise
+                logger.warning("delete of volume snapshot %s refused, retry %d/%d: %s",
+                               snap_id, attempt, attempts, exc)
+                time.sleep(pause)
 
     def _poll_volume_field(self, vol_id, field, target, timeout=120,
                            interval=5):
