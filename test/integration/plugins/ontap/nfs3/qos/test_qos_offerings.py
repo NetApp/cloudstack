@@ -195,52 +195,53 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
         super(TestOntapNFS3QosOfferings, cls).tearDownClass()
 
     # ------------------------------------------------------------------
-    # Disk offerings
+    # Disk offerings (IOPS values are offset from the iSCSI QoS suite so
+    # concurrent iSCSI and NFS3 runs never share an SVM QoS policy name)
     # ------------------------------------------------------------------
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_01_fixed_disk_max_iops_only(self):
         """A fixed disk with only a maximum maps to cs_0_to_{max}."""
-        offering = self._disk_offering(miniops=0, maxiops=410, zero_min=True)
+        offering = self._disk_offering(miniops=0, maxiops=1410, zero_min=True)
         volume = self._create_volume(self.__class__.pool.id, offering=offering)
-        self._assert_qos(volume, 0, 410)
+        self._assert_qos(volume, 0, 1410)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_02_fixed_disk_min_and_max_iops(self):
         """Min and max IOPS are applied on AFF and rejected on FAS."""
-        offering = self._disk_offering(miniops=120, maxiops=460)
-        self._create_min_iops_volume(offering, 120, 460)
+        offering = self._disk_offering(miniops=120, maxiops=1460)
+        self._create_min_iops_volume(offering, 120, 1460)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_03_fixed_disk_min_iops_only(self):
         """A minimum with no maximum is applied on AFF and rejected on FAS."""
-        offering = self._disk_offering(miniops=180, maxiops=180, zero_max=True)
-        self._create_min_iops_volume(offering, 180, 0)
+        offering = self._disk_offering(miniops=1180, maxiops=1180, zero_max=True)
+        self._create_min_iops_volume(offering, 1180, 0)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_04_custom_size_disk_with_fixed_iops(self):
         """A custom-size disk keeps the IOPS written on the offering."""
         offering = self._disk_offering(
-            custom_size=True, miniops=0, maxiops=470, zero_min=True
+            custom_size=True, miniops=0, maxiops=1470, zero_min=True
         )
         volume = self._create_volume(self.__class__.pool.id, offering=offering, size=1)
-        self._assert_qos(volume, 0, 470)
+        self._assert_qos(volume, 0, 1470)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_05_custom_iops_disk_max_only(self):
         """Custom IOPS with a zero minimum stores only the maximum."""
         offering = self._disk_offering(custom_iops=True)
         volume = self._create_volume(
-            self.__class__.pool.id, offering=offering, miniops=0, maxiops=480,
+            self.__class__.pool.id, offering=offering, miniops=0, maxiops=1480,
         )
-        self._assert_qos(volume, 0, 480)
+        self._assert_qos(volume, 0, 1480)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_06_custom_iops_disk_min_and_max(self):
         """Custom min and max IOPS are applied on AFF and rejected on FAS."""
         offering = self._disk_offering(custom_iops=True)
         self._create_min_iops_volume(
-            offering, 130, 490, custom_miniops=130, custom_maxiops=490
+            offering, 130, 1490, custom_miniops=130, custom_maxiops=1490
         )
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
@@ -249,14 +250,14 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
         offering = self._disk_offering(custom_size=True, custom_iops=True)
         volume = self._create_volume(
             self.__class__.pool.id, offering=offering,
-            size=1, miniops=0, maxiops=500,
+            size=1, miniops=0, maxiops=1500,
         )
-        self._assert_qos(volume, 0, 500)
+        self._assert_qos(volume, 0, 1500)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_08_provisioning_types_keep_iops(self):
         """Thin, sparse, and fat disks still receive a max-only QoS policy."""
-        for provisioning, max_iops in (("thin", 511), ("sparse", 512), ("fat", 513)):
+        for provisioning, max_iops in (("thin", 1511), ("sparse", 1512), ("fat", 1513)):
             offering = self._disk_offering(
                 miniops=0, maxiops=max_iops, zero_min=True,
                 provisioningtype=provisioning,
@@ -269,43 +270,43 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_09_shared_policy_survives_until_last_volume(self):
         """Two volumes with the same IOPS share a policy until both are gone."""
-        offering = self._disk_offering(miniops=0, maxiops=610, zero_min=True)
+        offering = self._disk_offering(miniops=0, maxiops=1610, zero_min=True)
         first = self._create_volume(self.__class__.pool.id, offering=offering)
         second = self._create_volume(self.__class__.pool.id, offering=offering)
-        self._assert_qos(first, 0, 610)
-        self._assert_qos(second, 0, 610)
-        policy = self.ontap.get_qos_policy(self.svm_name, self._policy_name(0, 610))
+        self._assert_qos(first, 0, 1610)
+        self._assert_qos(second, 0, 1610)
+        policy = self.ontap.get_qos_policy(self.svm_name, self._policy_name(0, 1610))
         if policy is not None and policy.get("object_count") is not None:
             self.assertGreaterEqual(int(policy["object_count"]), 2)
         self._delete_volume(first)
-        survivor = self._assert_qos(second, 0, 610)
+        survivor = self._assert_qos(second, 0, 1610)
         self.assertIsNotNone(survivor)
         self._delete_volume(second)
-        self._assert_policy_absent(0, 610)
+        self._assert_policy_absent(0, 1610)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_10_resize_replaces_qos_policy(self):
         """Resizing onto another disk offering replaces the QoS policy."""
-        original = self._disk_offering(disksize=1, miniops=0, maxiops=415, zero_min=True)
-        resized = self._disk_offering(disksize=2, miniops=0, maxiops=825, zero_min=True)
+        original = self._disk_offering(disksize=1, miniops=0, maxiops=1415, zero_min=True)
+        resized = self._disk_offering(disksize=2, miniops=0, maxiops=1825, zero_min=True)
         volume = self._create_volume(self.__class__.pool.id, offering=original)
-        self._assert_qos(volume, 0, 415)
+        self._assert_qos(volume, 0, 1415)
         self._resize_volume(volume.id, disk_offering=resized)
         self._wait_ready(volume.id, timeout=120)
-        self._assert_qos(volume, 0, 825)
-        self._assert_policy_absent(0, 415)
+        self._assert_qos(volume, 0, 1825)
+        self._assert_policy_absent(0, 1415)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_11_resize_clears_qos_policy(self):
         """Resizing onto a disk offering without IOPS removes the policy."""
-        original = self._disk_offering(disksize=1, miniops=0, maxiops=430, zero_min=True)
+        original = self._disk_offering(disksize=1, miniops=0, maxiops=1430, zero_min=True)
         cleared = self._disk_offering(disksize=2)
         volume = self._create_volume(self.__class__.pool.id, offering=original)
-        self._assert_qos(volume, 0, 430)
+        self._assert_qos(volume, 0, 1430)
         self._resize_volume(volume.id, disk_offering=cleared)
         self._wait_ready(volume.id, timeout=120)
         self._assert_no_qos(volume)
-        self._assert_policy_absent(0, 430)
+        self._assert_policy_absent(0, 1430)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_12_reject_disk_offering_min_above_max(self):
@@ -353,7 +354,7 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
         """A minimum above the pool IOPS capacity is rejected on AFF."""
         if not self.__class__.is_aff:
             self.skipTest("Pool IOPS capacity is enforced on minimum IOPS, which FAS rejects earlier")
-        offering = self._disk_offering(miniops=200, maxiops=200, tagged=True)
+        offering = self._disk_offering(miniops=210, maxiops=210, tagged=True)
         pool = None
         try:
             pool = self.__class__._create_qos_pool(
@@ -379,7 +380,7 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
                           ("destroy", "destroyed", "expunging", "expunged"))
 
             self._delete_volumes_named(name)
-            self._assert_policy_absent(200, 200)
+            self._assert_policy_absent(210, 210)
         finally:
             self._force_delete_pool(pool)
 
@@ -390,31 +391,31 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_16_fixed_compute_override_qos_disk(self):
         """A fixed compute offering plus an override disk applies that disk's QoS."""
-        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=440, zero_min=True)
+        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=1440, zero_min=True)
         compute = self._fixed_compute()
         vm = self._deploy(compute, root_disk=root_disk)
-        self._assert_qos(self._root_volume(vm), 0, 440)
+        self._assert_qos(self._root_volume(vm), 0, 1440)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_17_compute_offering_with_its_own_iops(self):
         """IOPS set on the compute offering are applied to its implicit root disk."""
-        compute = self._fixed_compute(miniops=0, maxiops=450)
+        compute = self._fixed_compute(miniops=0, maxiops=1450)
         vm = self._deploy(compute)
-        self._assert_qos(self._root_volume(vm), 0, 450)
+        self._assert_qos(self._root_volume(vm), 0, 1450)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_18_compute_bound_to_qos_disk(self):
         """A compute offering bound to a disk offering uses that disk's QoS."""
-        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=455, zero_min=True)
+        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=1455, zero_min=True)
         compute = self._fixed_compute(disk=root_disk)
         vm = self._deploy(compute)
-        self._assert_qos(self._root_volume(vm), 0, 455)
+        self._assert_qos(self._root_volume(vm), 0, 1455)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_19_strict_compute_rejects_disk_override(self):
         """A strict compute offering rejects a different disk at deploy."""
-        bound = self._disk_offering(disksize=8, miniops=0, maxiops=465, zero_min=True)
-        override = self._disk_offering(disksize=8, miniops=0, maxiops=475, zero_min=True)
+        bound = self._disk_offering(disksize=8, miniops=0, maxiops=1465, zero_min=True)
+        override = self._disk_offering(disksize=8, miniops=0, maxiops=1475, zero_min=True)
         compute = self._fixed_compute(disk=bound, strict=True)
         with self.assertRaises(CloudstackAPIException) as caught:
             self._deploy(compute, root_disk=override)
@@ -425,14 +426,14 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_20_custom_compute_with_qos_disk(self):
         """A custom compute offering deploys with the QoS of its bound disk."""
-        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=485, zero_min=True)
+        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=1485, zero_min=True)
         compute = self._custom_compute(root_disk)
         vm = self._deploy(compute, details={
             "cpuNumber": "1",
             "cpuSpeed": "500",
             "memory": "512",
         })
-        self._assert_qos(self._root_volume(vm), 0, 485)
+        self._assert_qos(self._root_volume(vm), 0, 1485)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_21_custom_compute_custom_root_disk(self):
@@ -446,10 +447,10 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
                 "cpuSpeed": "500",
                 "memory": "512",
                 "minIops": "0",
-                "maxIops": "540",
+                "maxIops": "1540",
             },
         )
-        self._assert_qos(self._root_volume(vm), 0, 540)
+        self._assert_qos(self._root_volume(vm), 0, 1540)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_22_custom_iops_on_compute_offering(self):
@@ -457,34 +458,34 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
         compute = self._fixed_compute(custom_iops=True)
         vm = self._deploy(compute, details={
             "minIops": "0",
-            "maxIops": "530",
+            "maxIops": "1530",
         })
-        self._assert_qos(self._root_volume(vm), 0, 530)
+        self._assert_qos(self._root_volume(vm), 0, 1530)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_23_root_without_iops_and_qos_data_disk(self):
         """A plain root disk stays unlimited while the attached data disk has a policy."""
         root_disk = self._disk_offering(disksize=8)
-        data_disk = self._disk_offering(miniops=0, maxiops=545, zero_min=True)
+        data_disk = self._disk_offering(miniops=0, maxiops=1545, zero_min=True)
         compute = self._fixed_compute()
         vm = self._deploy(compute, root_disk=root_disk)
         self._assert_no_qos(self._root_volume(vm))
         data = self._create_volume(self.__class__.pool.id, offering=data_disk)
         self._attach(vm, data)
-        self._assert_qos(data, 0, 545)
+        self._assert_qos(data, 0, 1545)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_24_root_and_data_use_different_policies(self):
         """Root and data disks keep the different policies from their offerings."""
-        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=550, zero_min=True)
-        data_disk = self._disk_offering(miniops=0, maxiops=560, zero_min=True)
+        root_disk = self._disk_offering(disksize=8, miniops=0, maxiops=1550, zero_min=True)
+        data_disk = self._disk_offering(miniops=0, maxiops=1560, zero_min=True)
         compute = self._fixed_compute()
         vm = self._deploy(compute, root_disk=root_disk)
-        self._assert_qos(self._root_volume(vm), 0, 550)
+        self._assert_qos(self._root_volume(vm), 0, 1550)
         data = self._create_volume(self.__class__.pool.id, offering=data_disk)
         self._attach(vm, data)
-        self._assert_qos(data, 0, 560)
-        self._assert_qos(self._root_volume(vm), 0, 550)
+        self._assert_qos(data, 0, 1560)
+        self._assert_qos(self._root_volume(vm), 0, 1550)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_25_hypervisor_rate_limits_do_not_create_ontap_policy(self):
@@ -501,7 +502,7 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
         and memory inside the offering's minimum and maximum.
         """
         root_disk = self._disk_offering(
-            disksize=8, miniops=0, maxiops=570, zero_min=True
+            disksize=8, miniops=0, maxiops=1570, zero_min=True
         )
         compute = self._constrained_compute(root_disk)
         self._assert_constrained_offering(
@@ -513,7 +514,7 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
             "memory": "1024",
         })
         self._assert_vm_compute(vm, cpu=2, speed=500, memory=1024)
-        self._assert_qos(self._root_volume(vm), 0, 570)
+        self._assert_qos(self._root_volume(vm), 0, 1570)
 
     @attr(tags=["nfs3_qos"], required_hardware=True)
     def test_27_constrained_compute_custom_iops(self):
@@ -532,10 +533,10 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
             "cpuNumber": "1",
             "memory": "768",
             "minIops": "0",
-            "maxIops": "580",
+            "maxIops": "1580",
         })
         self._assert_vm_compute(vm, cpu=1, speed=500, memory=768)
-        self._assert_qos(self._root_volume(vm), 0, 580)
+        self._assert_qos(self._root_volume(vm), 0, 1580)
 
     # ------------------------------------------------------------------
     # A rejected resize changes nothing
@@ -557,8 +558,8 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
                 "Pool IOPS capacity is enforced on minimum IOPS, "
                 "which FAS rejects earlier"
             )
-        original = self._disk_offering(disksize=1, miniops=50, maxiops=500)
-        rejected = self._disk_offering(disksize=2, miniops=200, maxiops=500)
+        original = self._disk_offering(disksize=1, miniops=50, maxiops=1500)
+        rejected = self._disk_offering(disksize=2, miniops=200, maxiops=1500)
         pool = None
         volume = None
         try:
@@ -568,16 +569,16 @@ class TestOntapNFS3QosOfferings(qos.OntapQosOfferingsBase):
             )
             self.__class__.pool2 = pool
             volume = self._create_volume(pool.id, offering=original)
-            self._assert_qos(volume, 50, 500, pool=pool)
+            self._assert_qos(volume, 50, 1500, pool=pool)
 
             with self.assertRaises(Exception) as caught:
                 self._resize_volume(volume.id, disk_offering=rejected)
             self.assertIn(POOL_IOPS_EXCEEDED, str(caught.exception))
 
-            self._assert_qos(volume, 50, 500, pool=pool)
-            self._assert_policy_absent(200, 500)
+            self._assert_qos(volume, 50, 1500, pool=pool)
+            self._assert_policy_absent(200, 1500)
         finally:
             if volume is not None:
                 self._delete_volume(volume, pool=pool)
             self._force_delete_pool(pool)
-            self._delete_unused_qos_policy(self._policy_name(50, 500))
+            self._delete_unused_qos_policy(self._policy_name(50, 1500))

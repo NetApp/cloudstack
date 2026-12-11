@@ -26,12 +26,13 @@ CI wiring:
 - Runtime config: generated from a populated Jenkins Secret file and separate
   Jenkins credentials; populated inventory and real credentials are never
   committed
-- Test order: `setup_zone`, `iscsi`, then `nfs3`
+- Test order: `setup_zone` first, then `iscsi` and `nfs3` protocol batches concurrently (`PARALLEL_PROTOCOLS=true`; set `PARALLEL_PROTOCOLS=false` for serial fallback)
 - Archived results: `presubmit-results/phase2/marvin/`
 
 The pipeline installs the version-matched Marvin archive produced by the
-CloudStack package build, stages this directory on a reverted lab VM, and runs
-the protocol batches sequentially. See
+CloudStack package build, stages this directory on a reverted lab VM, runs
+`setup_zone`, and then executes the 7 iSCSI suites and 7 NFS3 suites in two
+concurrent protocol lanes. See
 [`private-cicd/docs/PRIVATE-CICD-GUIDE.md`](../../../../private-cicd/docs/PRIVATE-CICD-GUIDE.md)
 for the deployment, health-gate, and artifact contracts.
 
@@ -192,11 +193,11 @@ The test classes read `storageIP`, `svmName`, `username`, and `password` from th
 
 ## Running the tests
 
-**Always run from the repo root.** The recommended entry point is [`run_tests.sh`](run_tests.sh), which runs suites sequentially (required for shared test state) and writes unified reports under `results/`.
+**Always run from the repo root.** The recommended entry point is [`run_tests.sh`](run_tests.sh), which runs suites sequentially *within* each protocol lane (preserving shared class and SAN igroup state) while running the **iSCSI and NFS3 protocol batches concurrently** in `both` / `all` modes by default.
 
 ### Protocol batch commands (recommended)
 
-Run all suites for one protocol in a single batch, then inspect consolidated results:
+Run all suites for one protocol in a single batch, or run both protocols concurrently:
 
 ```bash
 # iSCSI only — 7 suites
@@ -205,10 +206,14 @@ bash test/integration/plugins/ontap/run_tests.sh iscsi
 # NFS3 only — 7 suites
 bash test/integration/plugins/ontap/run_tests.sh nfs3
 
-# Full plugin validation: iSCSI batch, then NFS3 batch
+# Full plugin validation: iSCSI batch || NFS3 batch concurrently (~max(t_iscsi, t_nfs3))
 bash test/integration/plugins/ontap/run_tests.sh both
 
-# Default (setup_zone + iscsi + nfs3; excludes cleanup_zone)
+# Force sequential execution (iSCSI then NFS3) when debugging on a constrained host
+bash test/integration/plugins/ontap/run_tests.sh --serial both
+PARALLEL_PROTOCOLS=false bash test/integration/plugins/ontap/run_tests.sh both
+
+# Default (setup_zone first, then iscsi || nfs3 concurrently; excludes cleanup_zone)
 bash test/integration/plugins/ontap/run_tests.sh
 bash test/integration/plugins/ontap/run_tests.sh all
 
@@ -226,10 +231,10 @@ Each protocol batch runs suites in this order: pool lifecycle → pool with volu
 
 | Command | What it runs |
 | --------- | -------------- |
-| `run_tests.sh iscsi` | All 7 iSCSI suites + unified iSCSI report |
-| `run_tests.sh nfs3` | All 7 NFS3 suites + unified NFS3 report |
-| `run_tests.sh both` | iSCSI batch, then NFS3 batch + combined report |
-| `run_tests.sh all` | `setup_zone`, then `both` (iSCSI before NFS3) |
+| `run_tests.sh iscsi` | All 7 iSCSI suites sequentially + unified iSCSI report |
+| `run_tests.sh nfs3` | All 7 NFS3 suites sequentially + unified NFS3 report |
+| `run_tests.sh both` | `iscsi` and `nfs3` batches **concurrently** (`--serial` or `PARALLEL_PROTOCOLS=false` for sequential) + combined report |
+| `run_tests.sh all` | `setup_zone` sequentially, then `both` (`iscsi` ∥ `nfs3`), then the migration suites + combined report |
 | `run_tests.sh nfs3_workflow` | Single suite by tag (unchanged) |
 | `run_tests.sh nfs3_template_cache_negative` | NFS3 template-cache boundary/negative suite |
 | `run_tests.sh iscsi_template_cache_negative` | iSCSI template-cache boundary/negative suite |
@@ -285,7 +290,7 @@ test/integration/plugins/ontap/.venv/bin/python \
 
 > **Python 3.10+:** Always invoke legacy nose through `nose_compat.py`. The wrapper restores the `collections.Callable` alias that nose test discovery requires.
 
-> **Single-host lab:** Suites within a batch run **sequentially** (not in parallel). iSCSI completes before NFS3 starts in `both`/`all` so the one KVM host is not shared across protocol operations simultaneously.
+> **Concurrency:** Suites *within* the same protocol batch run **sequentially** (preserving shared class and SAN igroup state), while the **iSCSI and NFS3 protocol batches run concurrently** after `setup_zone` (use `--serial` or `PARALLEL_PROTOCOLS=false` to run sequentially).
 
 ---
 
@@ -357,9 +362,9 @@ self.assertEqual(result.state, "Maintenance")
 iSCSI igroups are named from the host UUID and SVM, not from the storage pool.
 Each iSCSI suite snapshots existing host igroups during `setUpClass()` and
 checks that pool-only operations preserve that baseline. Tests may therefore
-run while another ONTAP iSCSI pool uses the same SVM. The negative tests that
-deliberately delete igroups still require exclusive SVM use and skip when
-another ONTAP pool is present.
+run while another ONTAP iSCSI pool uses the same SVM. The negative tests that deliberately delete SAN igroups still require exclusive
+iSCSI use of the SVM and skip only when another ONTAP **iSCSI** pool is present
+(concurrent NFS3 pools on the same SVM do not use igroups and do not cause skips).
 
 ---
 

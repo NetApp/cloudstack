@@ -17,17 +17,21 @@
 # under the License.
 
 # Run ONTAP Marvin integration tests by tag or protocol batch.
-# Each test file runs individually so sequential test state is preserved.
+# Each test file within a protocol runs sequentially so shared class/igroup
+# state is preserved; across protocols (both / all), iSCSI and NFS3 run
+# concurrently by default (disable with --serial or PARALLEL_PROTOCOLS=false).
 #
 # Usage (from cloudstack repo root):
-#   bash test/integration/plugins/ontap/run_tests.sh              # setup + iscsi + nfs3
-#   bash test/integration/plugins/ontap/run_tests.sh iscsi      # all iSCSI suites
-#   bash test/integration/plugins/ontap/run_tests.sh nfs3       # all NFS3 suites
-#   bash test/integration/plugins/ontap/run_tests.sh both         # iscsi then nfs3
-#   bash test/integration/plugins/ontap/run_tests.sh migration  # setup + ordered migration suites
-#   bash test/integration/plugins/ontap/run_tests.sh asup       # ASUP telemetry (nightly; not presubmit)
-#   bash test/integration/plugins/ontap/run_tests.sh nfs3_workflow  # single suite
+#   bash test/integration/plugins/ontap/run_tests.sh                 # setup + (iscsi || nfs3)
+#   bash test/integration/plugins/ontap/run_tests.sh iscsi           # all iSCSI suites
+#   bash test/integration/plugins/ontap/run_tests.sh nfs3            # all NFS3 suites
+#   bash test/integration/plugins/ontap/run_tests.sh both            # iscsi || nfs3 concurrently
+#   bash test/integration/plugins/ontap/run_tests.sh --serial both   # iscsi then nfs3 serially
+#   bash test/integration/plugins/ontap/run_tests.sh migration       # setup + ordered migration suites
+#   bash test/integration/plugins/ontap/run_tests.sh asup            # ASUP telemetry (nightly; not presubmit)
+#   bash test/integration/plugins/ontap/run_tests.sh nfs3_workflow   # single suite
 
+SCRIPT_PATH="${BASH_SOURCE[0]}"
 ONTAP_DIR=test/integration/plugins/ontap
 CFG=${ONTAP_DIR}/ontap.cfg
 RESULTS_BASE=${ONTAP_DIR}/results
@@ -36,7 +40,30 @@ NOSE_RUNNER=${ONTAP_DIR}/nose_compat.py
 ONTAP_PREREQS=${ONTAP_DIR}/check_ontap_prereqs.py
 export PYTHONPATH=${ONTAP_DIR}:${PYTHONPATH:-}
 export PYTHONUNBUFFERED=1
-FILTER="${1:-all}"
+
+PARALLEL_PROTOCOLS="${PARALLEL_PROTOCOLS:-true}"
+RESULTS_PARENT_DIR="${RESULTS_PARENT_DIR:-}"
+FILTER="all"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --parallel)
+            PARALLEL_PROTOCOLS="true"
+            shift
+            ;;
+        --serial)
+            PARALLEL_PROTOCOLS="false"
+            shift
+            ;;
+        --parent-dir)
+            RESULTS_PARENT_DIR="${2:?--parent-dir requires a path}"
+            shift 2
+            ;;
+        *)
+            FILTER="$1"
+            shift
+            ;;
+    esac
+done
 
 if [[ -x ${ONTAP_DIR}/.venv/bin/python ]]; then
     PYTHON=${ONTAP_DIR}/.venv/bin/python
@@ -136,7 +163,7 @@ print_final_summary() {
 
 init_batch() {
     local protocol="$1"
-    local parent_dir="${2:-}"
+    local parent_dir="${2:-${RESULTS_PARENT_DIR:-}}"
 
     BATCH_PROTOCOL="$protocol"
     BATCH_START=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -433,11 +460,111 @@ run_single_suite_by_tag() {
 
 write_combined_both_summary() {
     local both_dir="$1"
+    local mode="${2:-serial}"
     $PYTHON "$AGGREGATE" \
         --out-dir "$both_dir" \
         --summary-tsv "$SUMMARY_FILE" \
-        --meta-json "{\"filter\":\"both\",\"resultsDir\":\"${both_dir}\"}" \
+        --meta-json "{\"filter\":\"both\",\"mode\":\"${mode}\",\"resultsDir\":\"${both_dir}\"}" \
         --print
+}
+
+run_child_protocol_lane() {
+    local protocol="$1"
+    local both_dir="$2"
+    local lane_log="${both_dir}/${protocol}.log"
+
+    set +e
+    RESULTS_PARENT_DIR="$both_dir" bash "$SCRIPT_PATH" "$protocol" \
+        2>&1 | tee "$lane_log" \
+        | awk -v prefix="[${protocol}]" '{ print prefix " " $0; fflush() }'
+    local rc="${PIPESTATUS[0]}"
+    set -e
+    return "$rc"
+}
+
+merge_child_protocol_results() {
+    local protocol="$1"
+    local both_dir="$2"
+    local child_rc="$3"
+    local proto_dir="${both_dir}/${protocol}"
+    local proto_tsv="${proto_dir}/summary.tsv"
+    local proto_json="${proto_dir}/summary.json"
+
+    if [[ -f "$proto_tsv" ]]; then
+        cat "$proto_tsv" >> "$SUMMARY_FILE"
+    fi
+
+    if [[ -f "$proto_json" ]]; then
+        local counts p_cnt f_cnt s_cnt
+        counts=$($PYTHON -c "
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as fh:
+    totals = json.load(fh).get('totals', {})
+print('%d %d %d' % (
+    int(totals.get('passed', 0)),
+    int(totals.get('failed', 0)),
+    int(totals.get('skipped', 0)),
+))
+" "$proto_json")
+        read -r p_cnt f_cnt s_cnt <<< "$counts"
+        PASS=$((PASS + p_cnt))
+        FAIL=$((FAIL + f_cnt))
+        SKIP=$((SKIP + s_cnt))
+    elif [[ "$child_rc" -ne 0 ]]; then
+        printf '%s\t%s\t%s\tFAIL\t%s\n' \
+            "$protocol" "${protocol} batch" "(prereqs/init)" \
+            "protocol lane exited with code ${child_rc}" >> "$SUMMARY_FILE"
+        FAIL=$((FAIL + 1))
+    fi
+
+    if [[ "$child_rc" -ne 0 ]]; then
+        GLOBAL_BATCH_FAIL=$((GLOBAL_BATCH_FAIL + 1))
+    fi
+}
+
+run_both_batches() {
+    local both_dir="$1"
+    local include_migration="${2:-false}"
+    local include_asup="${3:-false}"
+    local mode
+
+    if [[ "${PARALLEL_PROTOCOLS}" == "true" ]]; then
+        mode="parallel"
+        echo ""
+        echo "================================================================"
+        echo "  Running iSCSI and NFS3 protocol batches CONCURRENTLY"
+        echo "  Combined results: ${both_dir}"
+        echo "================================================================"
+
+        run_child_protocol_lane iscsi "$both_dir" &
+        local iscsi_pid=$!
+        sleep 1
+        run_child_protocol_lane nfs3 "$both_dir" &
+        local nfs3_pid=$!
+
+        local iscsi_rc=0 nfs3_rc=0
+        set +e
+        wait "$iscsi_pid" || iscsi_rc=$?
+        wait "$nfs3_pid" || nfs3_rc=$?
+        set -e
+
+        merge_child_protocol_results iscsi "$both_dir" "$iscsi_rc"
+        merge_child_protocol_results nfs3 "$both_dir" "$nfs3_rc"
+    else
+        mode="serial"
+        run_protocol_batch iscsi "$both_dir"
+        run_protocol_batch nfs3 "$both_dir"
+    fi
+
+    # Migration suites run after both protocol lanes (as on main), and before
+    # the combined summary so they are included in it.
+    if [[ "$include_migration" == "true" ]]; then
+        run_migration_batch "$both_dir"
+    fi
+    if [[ "$include_asup" == "true" ]]; then
+        run_asup_batch "$both_dir"
+    fi
+    write_combined_both_summary "$both_dir" "$mode"
 }
 
 # ---------------------------------------------------------------------------
@@ -450,31 +577,30 @@ case "$FILTER" in
     all)
         run_group "Advanced zone setup" "setup_zone" \
             "${ONTAP_DIR}/zone_setup/test_setup_zone.py"
+        if [[ "$FAIL" -ne 0 || "$GLOBAL_BATCH_FAIL" -ne 0 ]]; then
+            print_final_summary
+            echo "Zone setup failed; protocol suites cannot run" >&2
+            exit 1
+        fi
 
         BOTH_DIR="${RESULTS_BASE}/$(date +"%Y%m%d-%H%M%S")-both"
         mkdir -p "$BOTH_DIR"
         ln -sfn "$(basename "$BOTH_DIR")" "${RESULTS_BASE}/latest-both"
 
-        run_protocol_batch iscsi "$BOTH_DIR"
-        run_protocol_batch nfs3 "$BOTH_DIR"
-        run_migration_batch "$BOTH_DIR"
-        run_asup_batch "$BOTH_DIR"
-        write_combined_both_summary "$BOTH_DIR"
+        run_both_batches "$BOTH_DIR" true true
         ;;
     both)
         BOTH_DIR="${RESULTS_BASE}/$(date +"%Y%m%d-%H%M%S")-both"
         mkdir -p "$BOTH_DIR"
         ln -sfn "$(basename "$BOTH_DIR")" "${RESULTS_BASE}/latest-both"
 
-        run_protocol_batch iscsi "$BOTH_DIR"
-        run_protocol_batch nfs3 "$BOTH_DIR"
-        write_combined_both_summary "$BOTH_DIR"
+        run_both_batches "$BOTH_DIR"
         ;;
     iscsi)
-        run_protocol_batch iscsi
+        run_protocol_batch iscsi "${RESULTS_PARENT_DIR:-}"
         ;;
     nfs3)
-        run_protocol_batch nfs3
+        run_protocol_batch nfs3 "${RESULTS_PARENT_DIR:-}"
         ;;
     migration)
         run_group "Advanced zone setup" "setup_zone" \

@@ -65,13 +65,14 @@ from marvin.cloudstackAPI import (
     startVirtualMachine as startVirtualMachineAPI,
     stopVirtualMachine as stopVirtualMachineAPI,
     resizeVolume as resizeVolumeAPI,
+    updateServiceOffering as updateServiceOfferingAPI,
     updateStoragePool as updateStoragePoolAPI,
 )
 from marvin.cloudstackAPI import listHosts as listHostsAPI
 from marvin.cloudstackException import CloudstackAPIException
 from marvin.cloudstackTestCase import cloudstackTestCase
 from marvin.jsonHelper import jsonDump
-from marvin.lib.base import Account, DiskOffering
+from marvin.lib.base import Account, DiskOffering, ServiceOffering
 from marvin.sshClient import SshClient
 from marvin.lib.common import (
     get_domain, get_zone, list_clusters, list_storage_pools,
@@ -1164,6 +1165,74 @@ def run_invalid_capacitybytes_rejections(test, create_pool, cleanup_pool, log):
         )
 
 
+def _pool_matches_protocol(pool, details, protocol):
+    """Return True if *pool* belongs to *protocol* (or *protocol* is None)."""
+    if not protocol:
+        return True
+    want = protocol.upper()
+    detail_proto = ((details or {}).get("protocol") or "").upper()
+    if detail_proto:
+        return detail_proto == want
+    pool_type = (getattr(pool, "type", "") or "").lower()
+    if want == "ISCSI":
+        if pool_type == "networkfilesystem":
+            return False
+        return True
+    if want == "NFS3":
+        if "iscsi" in pool_type:
+            return False
+        return True
+    return True
+
+
+def pin_shared_system_offerings_to_tag(api_client, storage_tag):
+    """Pin shared-storage CloudStack system offerings (VRs, SSVM, CPVM) to *storage_tag*.
+
+    In CloudStack, untagged system offerings consider *every* Up cluster pool
+    via random shuffle. Pinning them to the default NFS primary pool's tag
+    (e.g. ``defaultPrim``) guarantees Virtual Routers spawned during concurrent
+    iSCSI || NFS3 suites never land on transient ONTAP test pools.
+    """
+    if not storage_tag:
+        return
+    try:
+        so_cmd = listServiceOfferingsAPI.listServiceOfferingsCmd()
+        so_cmd.issystem = True
+        system_offerings = api_client.listServiceOfferings(so_cmd) or []
+    except Exception as exc:
+        logger.warning(
+            "pin_shared_system_offerings_to_tag: listServiceOfferings failed: %s"
+            % exc
+        )
+        return
+
+    for offering in system_offerings:
+        storage_type = (getattr(offering, "storagetype", None) or "shared").lower()
+        if storage_type != "shared":
+            continue
+        existing_tags = (
+            getattr(offering, "storagetags", None)
+            or getattr(offering, "tags", None)
+            or ""
+        ).strip()
+        if existing_tags:
+            continue
+        try:
+            upd = updateServiceOfferingAPI.updateServiceOfferingCmd()
+            upd.id = offering.id
+            upd.storagetags = storage_tag
+            api_client.updateServiceOffering(upd)
+            logger.info(
+                "Pinned system offering '%s' (id=%s) to storage tag '%s'"
+                % (getattr(offering, "name", offering.id), offering.id, storage_tag)
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not pin system offering '%s' to tag '%s': %s"
+                % (getattr(offering, "name", offering.id), storage_tag, exc)
+            )
+
+
 # ---------------------------------------------------------------------------
 # Unique iSCSI initiator names
 # ---------------------------------------------------------------------------
@@ -1450,6 +1519,46 @@ class OntapTestBase(cloudstackTestCase):
                 % parse_ex
             )
 
+        cls._default_primary_tag = cls._discover_default_primary_tag()
+        if cls._default_primary_tag:
+            pin_shared_system_offerings_to_tag(
+                cls.apiClient, cls._default_primary_tag
+            )
+
+    @classmethod
+    def _discover_default_primary_tag(cls):
+        """Return the storage tag of the non-ONTAP default primary pool, if any.
+
+        When iSCSI and NFS3 suites run concurrently, pinning system offerings
+        (Virtual Routers) and untagged helper compute offerings to Primary1's
+        tag prevents CloudStack's random pool allocator from placing VR or
+        helper-VM ROOT disks onto transient ONTAP pools owned by the sibling
+        protocol lane.
+        """
+        try:
+            pools = list_storage_pools(
+                cls.apiClient, zoneid=cls.zone.id
+            ) or []
+        except Exception as exc:
+            logger.warning(
+                "_discover_default_primary_tag: list_storage_pools failed: %s"
+                % exc
+            )
+            return None
+
+        for pool in pools:
+            if (getattr(pool, "state", "") or "").lower() != "up":
+                continue
+            provider = (getattr(pool, "provider", "") or "").lower()
+            pool_type = (getattr(pool, "type", "") or "").lower()
+            details = _parse_pool_details(pool)
+            if "ontap" in provider or "ontap" in pool_type or details.get("svmName"):
+                continue
+            tags = (getattr(pool, "tags", None) or "").strip()
+            if tags:
+                return tags.split(",")[0].strip()
+        return None
+
     # ---- KVM storage cleanup helper ------------------------------------
 
     @classmethod
@@ -1502,14 +1611,38 @@ class OntapTestBase(cloudstackTestCase):
                 % cls.zone.name
             )
 
-        so_cmd = listServiceOfferingsAPI.listServiceOfferingsCmd()
-        offerings = cls.apiClient.listServiceOfferings(so_cmd) or []
-        if offerings:
-            # Custom offerings report memory=None. getattr's default is
-            # used only when the attribute is missing, so treat None as large
-            # and keep a real offering first.
-            offerings.sort(key=lambda s: getattr(s, "memory", None) or 9999)
-            cls.service_offering_id = offerings[0].id
+        default_tag = getattr(cls, "_default_primary_tag", None) or (
+            cls._discover_default_primary_tag()
+        )
+        if default_tag:
+            so = ServiceOffering.create(
+                cls.apiClient,
+                {
+                    "name": "ontap-default-prim-so-%d" % random.randint(0, 99999),
+                    "displaytext": "ONTAP helper VM SO pinned to default primary",
+                    "cpunumber": 1,
+                    "cpuspeed": 500,
+                    "memory": 512,
+                    "storagetype": "shared",
+                    "tags": default_tag,
+                },
+            )
+            cls._cleanup.append(so)
+            cls.service_offering_id = so.id
+        else:
+            so_cmd = listServiceOfferingsAPI.listServiceOfferingsCmd()
+            offerings = cls.apiClient.listServiceOfferings(so_cmd) or []
+            if offerings:
+                untagged = [
+                    s for s in offerings
+                    if not (getattr(s, "storagetags", None) or getattr(s, "tags", None))
+                    and not getattr(s, "hosttags", None)
+                ]
+                candidates = untagged if untagged else offerings
+                # Custom offerings report memory=None; treat None as large so a
+                # real offering sorts first (fix from main).
+                candidates.sort(key=lambda s: getattr(s, "memory", None) or 9999)
+                cls.service_offering_id = candidates[0].id
 
         cls.network_id = None
         if getattr(cls.zone, "networktype", "Basic").lower() != "advanced":
@@ -2107,8 +2240,13 @@ class OntapTestBase(cloudstackTestCase):
             "destroy", "destroyed", "expunging", "expunged"
         )
 
-    def _other_ontap_pools_on_svm(self, current_pool_id):
-        """Return other CloudStack ONTAP pools that use this suite's SVM."""
+    def _other_ontap_pools_on_svm(self, current_pool_id, protocol=None):
+        """Return other CloudStack ONTAP pools on this suite's SVM.
+
+        When *protocol* is provided (e.g. ``"ISCSI"`` for SAN igroup negative
+        tests), pools of other protocols (such as ``"NFS3"``) are ignored so
+        concurrent iSCSI || NFS3 execution does not falsely skip iSCSI tests.
+        """
         try:
             pools = list_storage_pools(self.apiClient) or []
         except Exception:
@@ -2118,6 +2256,8 @@ class OntapTestBase(cloudstackTestCase):
             if str(getattr(pool, "id", "")) == str(current_pool_id):
                 continue
             details = _parse_pool_details(pool)
+            if not _pool_matches_protocol(pool, details, protocol):
+                continue
             if details.get("svmName") == getattr(self, "svm_name", None):
                 others.append(pool)
                 continue
