@@ -68,7 +68,7 @@ steps have not yet run.  Always run the full suite.
 import base64
 import logging
 import random
-import re
+import time
 import unittest
 
 from nose.plugins.attrib import attr
@@ -161,16 +161,6 @@ class TestData:
 
 
 # ---------------------------------------------------------------------------
-# iSCSI path helpers
-# ---------------------------------------------------------------------------
-
-def _igroup_name(svm_name, host_uuid):
-    """Mirror OntapStorageUtils.getIgroupName: cs_{hostUuid}_{svmName}"""
-    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", str(host_uuid))
-    return ("cs_%s_%s" % (sanitized, svm_name))[:96]
-
-
-# ---------------------------------------------------------------------------
 # Sequential workflow test class
 # ---------------------------------------------------------------------------
 
@@ -223,7 +213,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         cls._setup_cloudstack_resources(config, cls.testdata[TestData.account])
 
-        cls._discover_vm_deploy_resources()
+        cls._discover_vm_deploy_resources(storage_tags=tags)
+
+        # Host igroups are shared across pools and the driver creates them
+        # lazily (grantAccess), so pool-only steps must leave them untouched.
+        cls._capture_igroup_baseline()
 
     # No per-test tearDown — state intentionally persists between steps.
 
@@ -454,17 +448,6 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
     # Step 01 - reject create when no aggregate space
     # ------------------------------------------------------------------
 
-    def _assert_igroup_unchanged(self, host, igroup_name, when):
-        """The igroup exists exactly when it did after pool creation."""
-        exists = self.ontap.get_igroup(
-            self.svm_name, igroup_name
-        ) is not None
-        baseline = getattr(self.__class__, "_igroup_baseline", {})
-        self.assertEqual(
-            exists, baseline.get(host.id, False),
-            "ONTAP igroup '%s' existence changed %s" % (igroup_name, when),
-        )
-
     @attr(tags=["iscsi_workflow"], required_hardware=True)
     def test_01_reject_create_when_no_aggregate_space(self):
         """
@@ -570,7 +553,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         Create an iSCSI primary storage pool and verify:
           - CloudStack state is Up, type is OntapiSCSI
           - ONTAP: FlexVol exists and is online
-          - ONTAP: one igroup per cluster host exists with the correct IQN initiator
+          - ONTAP: host igroups are unchanged (they are created at first volume access)
         """
         pool = self._create_pool()
         self.__class__.pool = pool
@@ -595,16 +578,10 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "ONTAP FlexVol should be 'online', got '%s'" % ontap_vol.get("state")
         )
 
-        # ONTAP: the plugin creates a host igroup lazily, the first time a
-        # LUN is mapped to that host (grantAccess), not when the pool is
-        # created. Record which igroups exist now; the resize, disable and
-        # maintenance steps must leave this state unchanged.
-        self.__class__._igroup_baseline = {}
-        for host in self.cluster_hosts:
-            igroup = self.ontap.get_igroup(
-                self.svm_name, _igroup_name(self.svm_name, host.id)
-            )
-            self.__class__._igroup_baseline[host.id] = igroup is not None
+        # ONTAP: the driver creates a host's igroup lazily at first volume
+        # access (grantAccess), not at pool creation, so creating the pool must
+        # leave the shared host igroups exactly as they were.
+        self._assert_igroup_baseline_unchanged("after pool creation")
 
         # Capacity reporting
         self._assert_pool_capacity(pool, "pool-created")
@@ -705,13 +682,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
         self.assertEqual(resized_ontap_vol.get("state"), "online")
 
-        for host in self.cluster_hosts:
-            iqn = (
-                self.host_iqn(host)
-            )
-            if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.id)
-                self._assert_igroup_unchanged(host, igroup_name, "after increase")
+        self._assert_igroup_baseline_unchanged("after growing the pool")
 
 
     # ------------------------------------------------------------------
@@ -740,10 +711,19 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
         listed = list_storage_pools(self.apiClient, id=pool.id)
         self.assertTrue(listed, "Pool missing before over-max resize")
+        # The precondition is the FlexVol size on ONTAP, which is what the
+        # over-max request is judged against and is the same for both
+        # protocols.  CloudStack's own capacity figure is not used: iSCSI
+        # reports the stored value while NFS reports the host-measured usable
+        # space (95% of the FlexVol with the default snapshot reserve) and
+        # refreshes it periodically, so it can legitimately differ from 300 TiB.
+        ontap_vol = self.ontap.get_volume(pool.name)
+        self.assertIsNotNone(
+            ontap_vol, "ONTAP FlexVol '%s' not found" % pool.name)
         self.assertEqual(
-            int(getattr(listed[0], "capacitybytes", 0) or 0),
+            int(ontap_vol.get("space", {}).get("size", 0) or 0),
             TestData.ONTAP_MAX_VOLUME_SIZE,
-            "Pool should sit at the 300 TiB maximum - test_05 must pass first"
+            "FlexVol should sit at the 300 TiB maximum - test_05 must pass first"
         )
 
         # Overshoot by only 1 GiB: at 0.0003% of the limit this probes the
@@ -780,13 +760,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "Pool should stay 'Up' after a rejected resize, got '%s'"
             % after[0].state
         )
-        for host in self.cluster_hosts:
-            iqn = (
-                self.host_iqn(host)
-            )
-            if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.id)
-                self._assert_igroup_unchanged(host, igroup_name, "after a rejected over-max grow")
+        self._assert_igroup_baseline_unchanged("after a rejected over-max grow")
 
 
     # ------------------------------------------------------------------
@@ -819,13 +793,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
         self.assertEqual(shrunk_ontap_vol.get("state"), "online")
 
-        for host in self.cluster_hosts:
-            iqn = (
-                self.host_iqn(host)
-            )
-            if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.id)
-                self._assert_igroup_unchanged(host, igroup_name, "after safe shrink")
+        self._assert_igroup_baseline_unchanged("after shrinking the pool")
 
 
     # ------------------------------------------------------------------
@@ -917,13 +885,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             )
             self.assertEqual(resized_ontap.get("state"), "online")
 
-        for host in self.cluster_hosts:
-            iqn = (
-                self.host_iqn(host)
-            )
-            if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.id)
-                self._assert_igroup_unchanged(host, igroup_name, "during disabled resize")
+        self._assert_igroup_baseline_unchanged("during resize of the disabled pool")
 
 
     # ------------------------------------------------------------------
@@ -1043,13 +1005,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             )
             self.assertEqual(resized_ontap.get("state"), "online")
 
-        for host in self.cluster_hosts:
-            iqn = (
-                self.host_iqn(host)
-            )
-            if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.id)
-                self._assert_igroup_unchanged(host, igroup_name, "during maintenance resize")
+        self._assert_igroup_baseline_unchanged("during resize in maintenance")
 
 
     # ------------------------------------------------------------------
@@ -1112,17 +1068,9 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "ONTAP FlexVol '%s' still exists after pool deletion" % pool_name
         )
 
-        # ONTAP: igroups for each cluster host must be deleted
-        for host in self.cluster_hosts:
-            iqn = self.host_iqn(host)
-            if not iqn or not iqn.startswith("iqn."):
-                continue
-            igroup_name = _igroup_name(self.svm_name, host.id)
-            igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
-            self.assertIsNone(
-                igroup,
-                "ONTAP igroup '%s' still exists after pool deletion" % igroup_name
-            )
+        # ONTAP: host igroups are shared per host and SVM (cs_<hostUuid>_<svm>)
+        # and live only while a LUN is mapped to them.
+        self._assert_host_igroups_follow_lun_maps("after pool deletion")
 
 
     # ------------------------------------------------------------------
@@ -1227,6 +1175,23 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         pool = self.__class__.pool
         vol = self.__class__.volume
 
+        # The VM's ROOT disk is placed by CloudStack on any enabled pool that
+        # matches the offering's storage tag.  A pool left behind by an aborted
+        # run would capture it and fail the placement checks later with an
+        # unhelpful id mismatch, so name the problem here.
+        competing = [
+            sp.name for sp in (list_storage_pools(self.apiClient) or [])
+            if sp.id != pool.id and sp.type == pool.type
+            and getattr(sp, "tags", None) == getattr(pool, "tags", None)
+            and sp.state == "Up"
+        ]
+        self.assertFalse(
+            competing,
+            "Other enabled pool(s) with tag '%s' exist: %s. The VM ROOT disk "
+            "could be placed on them instead of '%s'. Delete the leftovers "
+            "from an aborted run and re-run."
+            % (getattr(pool, "tags", None), competing, pool.name))
+
         log_progress(
             logger, "info",
             "Deploying VM for iSCSI pool '%s' (template=%s, offering=%s)",
@@ -1299,17 +1264,10 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "No LUN present in FlexVol '%s' after attach" % pool.name
         )
 
-        for host in self.cluster_hosts:
-            iqn = (
-                self.host_iqn(host)
-            )
-            if iqn and iqn.startswith("iqn."):
-                igroup_name = _igroup_name(self.svm_name, host.id)
-                self.assertIsNotNone(
-                    self.ontap.get_igroup(self.svm_name, igroup_name),
-                    "ONTAP igroup '%s' disappeared after volume attach"
-                    % igroup_name,
-                )
+        # KVM host / libvirt + ONTAP igroup of the host the VM runs on.  The
+        # plugin creates a host's igroup on its first LUN mapping, so this is
+        # the point where it must exist (with the host IQN) and hold the LUNs.
+        self._assert_vm_disks_on_host(vm.id, pool, "VM with attached volume")
 
 
     # ------------------------------------------------------------------
@@ -1466,6 +1424,15 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
         self.assertEqual(grown_vol.get("state"), "online")
         self._assert_vm_running_with_volume(vm.id, vol.id, "grow-with-vm")
+        # KVM host: the resize of the pool must not disturb the guest -
+        # same disks, device present, and libvirt still reports the LUN's size.
+        host_info = self._assert_vm_disks_on_host(vm.id, pool, "grow-with-vm")
+        if host_info:
+            self.assertEqual(
+                self._get_vm_data_disk_capacity(host_info["instance"]),
+                int(self._get_cs_volume(vol.id).size),
+                "libvirt capacity of the data disk changed after the pool "
+                "resize (grow-with-vm)")
         self.assertTrue(
             self.ontap.list_luns_in_volume(self.svm_name, pool.name),
             "LUN disappeared from FlexVol '%s' during the in-use resize"
@@ -1493,6 +1460,15 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
         self.assertEqual(shrunk_vol.get("state"), "online")
         self._assert_vm_running_with_volume(vm.id, vol.id, "shrink-with-vm")
+        # KVM host: the resize of the pool must not disturb the guest -
+        # same disks, device present, and libvirt still reports the LUN's size.
+        host_info = self._assert_vm_disks_on_host(vm.id, pool, "shrink-with-vm")
+        if host_info:
+            self.assertEqual(
+                self._get_vm_data_disk_capacity(host_info["instance"]),
+                int(self._get_cs_volume(vol.id).size),
+                "libvirt capacity of the data disk changed after the pool "
+                "resize (shrink-with-vm)")
         self.assertTrue(
             self.ontap.list_luns_in_volume(self.svm_name, pool.name),
             "LUN disappeared from FlexVol '%s' during the in-use resize"
@@ -1514,15 +1490,31 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - Pool transitions to Maintenance
           - Pool is removed from CloudStack after force deletion
           - ONTAP: FlexVol deleted
-          - ONTAP: igroups for all cluster hosts deleted
+          - ONTAP: the host igroup is removed once its last LUN is unmapped
         """
         self.assertIsNotNone(self.__class__.pool, "Pool absent - test_15 must pass first")
         self.assertIsNotNone(self.__class__.volume, "Volume absent - test_15 must pass first")
 
         # A volume still attached to a VM cannot be deleted, so unwind test_16
         # first.  Both steps are no-ops when test_16 skipped.
+        # KVM host: remember the domain and LUN devices while the VM runs
+        host_info = None
+        if self.__class__.vm is not None:
+            host_info = self._assert_vm_disks_on_host(
+                self.__class__.vm.id, self.__class__.pool,
+                "before detach/destroy")
+
         self._detach_volume_if_attached(self.__class__.volume.id)
         self.__class__._destroy_vm_if_present()
+
+        # KVM host: the domain is gone and every LUN device is released
+        if host_info:
+            self._assert_domain_absent(
+                host_info["host_ip"], host_info["instance"],
+                "after VM destroy")
+            self._assert_devices_gone(
+                host_info["host_ip"], list(host_info["wwids"].values()),
+                "after VM destroy")
 
         pool = self.__class__.pool
         pool_name = pool.name
@@ -1534,13 +1526,27 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         self.apiClient.deleteVolume(cmd)
         self.__class__.volume = None
 
-        # ONTAP: LUN must be gone from the FlexVol
-        luns = self.ontap.list_luns_in_volume(self.svm_name, pool_name)
-        self.assertEqual(
-            len(luns), 0,
-            "Expected 0 LUNs in FlexVol '%s' after volume deletion, found %d"
-            % (pool_name, len(luns))
+        # ONTAP: this volume's LUN must be gone from the FlexVol.  The FlexVol
+        # also holds LUNs that are not this test's (the template cache LUN and
+        # the guest network router's ROOT disk), so "no LUNs at all" is not the
+        # right check; look for this volume's own LUN.
+        data_lun = "/vol/%s/%s" % (pool_name, vol.name)
+        deadline = time.time() + 60
+        while True:
+            lun_names = [
+                l.get("name", "")
+                for l in self.ontap.list_luns_in_volume(self.svm_name, pool_name)
+            ]
+            if data_lun not in lun_names or time.time() >= deadline:
+                break
+            time.sleep(3)
+        self.assertNotIn(
+            data_lun, lun_names,
+            "LUN '%s' still exists in FlexVol '%s' after volume deletion "
+            "(other LUNs present: %s)" % (data_lun, pool_name, lun_names)
         )
+        logger.info("LUNs left in FlexVol '%s' after volume deletion: %s",
+                    pool_name, lun_names)
 
         # ONTAP: FlexVol must still be online (pool not yet deleted)
         ontap_vol = self.ontap.get_volume(pool_name)
@@ -1576,17 +1582,9 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "ONTAP FlexVol '%s' still exists after pool deletion" % pool_name
         )
 
-        # ONTAP: igroups for each cluster host must be deleted
-        for host in self.cluster_hosts:
-            iqn = self.host_iqn(host)
-            if not iqn or not iqn.startswith("iqn."):
-                continue
-            igroup_name = _igroup_name(self.svm_name, host.id)
-            igroup = self.ontap.get_igroup(self.svm_name, igroup_name)
-            self.assertIsNone(
-                igroup,
-                "ONTAP igroup '%s' still exists after pool deletion" % igroup_name
-            )
+        # ONTAP: the host igroup is removed when its last LUN is unmapped, and
+        # kept while other LUNs (other pools, system VM disks) are still mapped.
+        self._assert_host_igroups_follow_lun_maps("after volume and pool deletion")
 
     # ------------------------------------------------------------------
     # Step 20 - delete pool with flexvol predeleted
