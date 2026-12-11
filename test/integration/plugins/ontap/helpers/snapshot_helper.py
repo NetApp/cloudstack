@@ -335,6 +335,14 @@ CLONE_MARKER = CLONE_MOUNT + "/ontap-marker"
 # (OntapStorageConstants: ONTAP_SNAP_NAME, VOLUME_PATH, PRIMARY_POOL_ID, PROTOCOL).
 REQUIRED_SNAPSHOT_DETAILS = ("ontap_snap_name", "volume_path",
                              "primary_pool_id", "protocol")
+# Max IOPS on the QoS DATA offering of the volume suites. The QoS DATA volume and
+# every clone of its snapshots inherit it, so each carries the policy
+# cs_0_to_<this>_iops_<svm>.
+SNAPSHOT_QOS_MAX_IOPS = 650
+# Max IOPS on the QoS ROOT offering of the volume suites. VM-B is deployed with
+# it, and a clone of a ROOT snapshot of VM-B with no offering inherits it, so
+# each carries the policy cs_0_to_<this>_iops_<svm>.
+ROOT_QOS_MAX_IOPS = 500
 
 
 def _guest_disk_names(guest):
@@ -359,6 +367,15 @@ class OntapSnapshotBase(OntapTestBase):
     template_db_id = None  # numeric vm_template.id (template_spool_ref key)
     pool_db_id = None      # numeric storage_pool.id (template_spool_ref key)
     service_offering_id = None
+    root_disk_offering_id = None   # max-only QoS ROOT offering when WITH_QOS is set
+    qos_data_offering_id = None    # max-only QoS DATA offering when WITH_QOS is set
+    qos_vm = None                  # VM-Q: QoS ROOT disk, holds the QoS DATA volume
+    qos_vm2 = None                 # VM-R: QoS ROOT disk, second QoS VM for the move
+    qos_vm_ssh = None
+    qos_vm2_ssh = None
+    qos_volume = None              # QoS DATA volume attached to VM-Q
+    qos_dev = None                 # guest disk name of qos_volume on VM-Q
+    WITH_QOS = False       # a suite sets True to add QoS sources next to the plain ones
     network_id = None      # None for Basic zones
     _created_network_id = None  # network created by this suite for Advanced zones
     initial_volume_size = None
@@ -384,6 +401,9 @@ class OntapSnapshotBase(OntapTestBase):
         cls.dbConnection = testclient.getDbConnection()
         cls._all_volume_snapshot_ids = set()
         cls._all_template_ids = set()
+        # Max IOPS of every max-only QoS offering this suite creates; the policy
+        # cs_0_to_<iops>_iops_<svm> of each is removed at teardown once unused.
+        cls._qos_policy_iops = set()
         config = get_datacenter_config(testclient, cls)
 
         names = _PROTOCOLS[cls.PROTOCOL.upper()]
@@ -484,6 +504,50 @@ class OntapSnapshotBase(OntapTestBase):
         )
         cls._cleanup.append(disk_offering)
         cls.disk_offering_id = disk_offering.id
+        if cls.WITH_QOS:
+            # Max-only QoS offerings, the same way the migration suite builds
+            # them. The API rejects a minimum of 0, so each is created with
+            # min = max and min_iops is set to 0 in the database.
+            qos_data_offering = DiskOffering.create(
+                cls.apiClient,
+                {
+                    "name": "%sQosDO_%d" % (
+                        resource_prefix, random.randint(0, 99999)),
+                    "displaytext": "ONTAP %s VM QoS data disk offering (pool tag)"
+                                   % names["label"],
+                    "disksize": 2,
+                    "storagetype": "shared",
+                    "tags": tags,
+                    "miniops": SNAPSHOT_QOS_MAX_IOPS,
+                    "maxiops": SNAPSHOT_QOS_MAX_IOPS,
+                },
+            )
+            cls.dbConnection.execute(
+                "UPDATE disk_offering SET min_iops = 0 WHERE uuid = %s",
+                params=(qos_data_offering.id,))
+            cls._cleanup.append(qos_data_offering)
+            cls.qos_data_offering_id = qos_data_offering.id
+            cls._qos_policy_iops.add(SNAPSHOT_QOS_MAX_IOPS)
+            root_offering = DiskOffering.create(
+                cls.apiClient,
+                {
+                    "name": "%sRootDO_%d" % (
+                        resource_prefix, random.randint(0, 99999)),
+                    "displaytext": "ONTAP %s VM root disk offering (QoS, pool tag)"
+                                   % names["label"],
+                    "disksize": 8,
+                    "storagetype": "shared",
+                    "tags": tags,
+                    "miniops": ROOT_QOS_MAX_IOPS,
+                    "maxiops": ROOT_QOS_MAX_IOPS,
+                },
+            )
+            cls.dbConnection.execute(
+                "UPDATE disk_offering SET min_iops = 0 WHERE uuid = %s",
+                params=(root_offering.id,))
+            cls._cleanup.append(root_offering)
+            cls.root_disk_offering_id = root_offering.id
+            cls._qos_policy_iops.add(ROOT_QOS_MAX_IOPS)
         cls.pool_tags = tags
 
         # Detect zone type; resolve network ID for Advanced zones
@@ -531,15 +595,23 @@ class OntapSnapshotBase(OntapTestBase):
         the class if CloudStack still lists any of it.
 
         Order: VMs (a template cannot be deleted while a VM uses it), then
-        templates, volumes, volume snapshots, the guest network, and finally
-        the base class, which removes the pools, the volumes and the
-        account and offerings in ``cls._cleanup``.
+        templates, clone/dependent volumes, volume snapshots, source volumes,
+        the guest network, and finally the base class, which removes the
+        pools, account and offerings in ``cls._cleanup``.
         """
         cleanup_refs = list(cls._cleanup or [])
+        pool_names = [
+            pool.name for pool in (cls.pool, cls.pool2) if pool is not None
+        ]
         cls._delete_kept_vm_snapshots()
         cls._destroy_suite_vms()
         cls._delete_suite_templates()
-        cls._force_expunge_suite_volumes()
+        snapshot_source_ids = cls._snapshot_source_volume_ids()
+        # A snapshot response obtains its zone and backing-store context from
+        # its source volume.  Keep those source records until their snapshots
+        # have been deleted, but first remove clone volumes which may lock the
+        # ONTAP snapshots.
+        cls._force_expunge_suite_volumes(preserve_ids=snapshot_source_ids)
         for snap_id in list(cls._all_volume_snapshot_ids):
             try:
                 delete_with_lock_retry(
@@ -548,7 +620,9 @@ class OntapSnapshotBase(OntapTestBase):
                 cls._all_volume_snapshot_ids.discard(snap_id)
             except Exception as exc:
                 logger.warning("tearDownClass: could not delete volume snapshot "
-                               "%s after volume expunge: %s" % (snap_id, exc))
+                               "%s while its source volume was retained: %s"
+                               % (snap_id, exc))
+        cls._force_expunge_suite_volumes()
 
         # Delete the guest network created for this account in Advanced zones.
         if cls._created_network_id is not None:
@@ -584,11 +658,12 @@ class OntapSnapshotBase(OntapTestBase):
             # run is already handling Ctrl+C, still remove the setup objects.
             if cls._cleanup:
                 cls._delete_setup_resources()
+            cls._delete_unused_qos_policies()
 
-        leftovers = cls._suite_leftovers(cleanup_refs)
+        leftovers = cls._suite_leftovers(cleanup_refs, pool_names)
         if leftovers:
             logger.warning(
-                "tearDownClass left resources behind in CloudStack: %s"
+                "tearDownClass left resources behind in CloudStack or ONTAP: %s"
                 % "; ".join(leftovers))
 
     @classmethod
@@ -613,6 +688,35 @@ class OntapSnapshotBase(OntapTestBase):
                     else:
                         time.sleep(10)
         return failed
+
+    @classmethod
+    def _delete_unused_qos_policies(cls):
+        """Best effort: remove the max-only QoS policies this suite used.
+
+        The driver deletes a policy when the last volume on it is deleted. A
+        volume that disappears with the pool's FlexVol, or a run that stops
+        early, never reaches that path. A policy that ONTAP still reports in
+        use (object_count above 0) is left alone.
+        """
+        ontap = getattr(cls, "ontap", None)
+        if ontap is None or not cls.svm_name:
+            return
+        svm = str(cls.svm_name).replace(".", "_")
+        for maxiops in sorted(getattr(cls, "_qos_policy_iops", None) or ()):
+            name = "cs_0_to_%d_iops_%s" % (maxiops, svm)
+            try:
+                policy = ontap.get_qos_policy(cls.svm_name, name)
+                if not policy:
+                    continue
+                count = policy.get("object_count")
+                if count is None or int(count) > 0:
+                    logger.warning("tearDownClass: QoS policy %s is still in use "
+                                   "(object_count=%s); not deleting" % (name, count))
+                    continue
+                ontap.delete_qos_policy(cls.svm_name, name)
+            except Exception as exc:
+                logger.warning("tearDownClass: could not delete QoS policy %s: %s"
+                               % (name, exc))
 
     @classmethod
     def _list_suite_vms(cls):
@@ -700,8 +804,8 @@ class OntapSnapshotBase(OntapTestBase):
                 time.sleep(10)
 
     @classmethod
-    def _suite_leftovers(cls, cleanup_refs):
-        """What is still in CloudStack that this suite created, as readable labels."""
+    def _suite_leftovers(cls, cleanup_refs, pool_names=()):
+        """What the suite still owns in CloudStack or ONTAP."""
         left = []
         for vm in cls._list_suite_vms():
             left.append("VM %s" % vm.id)
@@ -709,7 +813,9 @@ class OntapSnapshotBase(OntapTestBase):
             if cls._template_listed(template_id):
                 left.append("template %s" % template_id)
         for snap_id in sorted(cls._all_volume_snapshot_ids):
-            if Snapshot.list(cls.apiClient, id=snap_id, listall=True):
+            listed = Snapshot.list(cls.apiClient, id=snap_id, listall=True) or []
+            if any((getattr(item, "state", "") or "").lower() != "destroyed"
+                   for item in listed):
                 left.append("volume snapshot %s" % snap_id)
         vol_cmd = listVolumesAPI.listVolumesCmd()
         vol_cmd.listall = True
@@ -734,14 +840,28 @@ class OntapSnapshotBase(OntapTestBase):
                     left.append("storage pool %s" % pool.name)
             except Exception:
                 pass  # no record left: the lookup reports it as missing
+        # Listing a deleted offering by ID can return the misleading 431
+        # "Account and domainId are needed for resource creation".  Compare
+        # against the complete active lists instead.
+        try:
+            active_service_offering_ids = {
+                item.id for item in ServiceOffering.list(cls.apiClient) or []
+            }
+            active_disk_offering_ids = {
+                item.id for item in DiskOffering.list(cls.apiClient) or []
+            }
+        except Exception as exc:
+            left.append("offering residue check failed: %s" % exc)
+            active_service_offering_ids = set()
+            active_disk_offering_ids = set()
         for obj in cleanup_refs:
             try:
                 if isinstance(obj, Account):
                     listed = Account.list(cls.apiClient, id=obj.id, listall=True)
                 elif isinstance(obj, ServiceOffering):
-                    listed = ServiceOffering.list(cls.apiClient, id=obj.id)
+                    listed = obj.id in active_service_offering_ids
                 elif isinstance(obj, DiskOffering):
-                    listed = DiskOffering.list(cls.apiClient, id=obj.id)
+                    listed = obj.id in active_disk_offering_ids
                 else:
                     continue
             except Exception as exc:
@@ -754,11 +874,31 @@ class OntapSnapshotBase(OntapTestBase):
                     raise
             if listed:
                 left.append("%s %s" % (type(obj).__name__, obj.id))
+        left.extend(cls._ontap_suite_leftovers(pool_names))
         return left
 
     @classmethod
-    def _force_expunge_suite_volumes(cls):
-        """Permanently remove every volume record created by this suite."""
+    def _snapshot_source_volume_ids(cls):
+        """Volume records which must remain until their snapshots are deleted."""
+        volume_ids = set()
+        for snap_id in cls._all_volume_snapshot_ids:
+            try:
+                snapshots = Snapshot.list(
+                    cls.apiClient, id=snap_id, listall=True) or []
+            except Exception as exc:
+                logger.warning("tearDownClass: could not resolve source volume "
+                               "for snapshot %s: %s" % (snap_id, exc))
+                continue
+            for snapshot in snapshots:
+                volume_id = getattr(snapshot, "volumeid", None)
+                if volume_id:
+                    volume_ids.add(volume_id)
+        return volume_ids
+
+    @classmethod
+    def _force_expunge_suite_volumes(cls, preserve_ids=None):
+        """Permanently remove suite volumes except explicitly preserved sources."""
+        preserve_ids = set(preserve_ids or ())
         cmd = listVolumesAPI.listVolumesCmd()
         cmd.listall = True
         cmd.account = cls.account.name
@@ -771,6 +911,8 @@ class OntapSnapshotBase(OntapTestBase):
         for volume in volumes:
             if not getattr(volume, "name", "").startswith(cls._vol_name_prefix):
                 continue
+            if volume.id in preserve_ids:
+                continue
             try:
                 destroy = destroyVolumeAPI.destroyVolumeCmd()
                 destroy.id = volume.id
@@ -779,6 +921,64 @@ class OntapSnapshotBase(OntapTestBase):
             except Exception as exc:
                 logger.warning("tearDownClass: could not expunge volume %s "
                                "(%s): %s" % (volume.id, volume.name, exc))
+
+    @classmethod
+    def _ontap_suite_leftovers(cls, pool_names):
+        """Return readable ONTAP residue for every FlexVol owned by this suite."""
+        ontap = getattr(cls, "ontap", None)
+        if ontap is None:
+            return []
+        left = []
+        for pool_name in pool_names:
+            try:
+                volume = ontap.get_volume(pool_name)
+            except Exception as exc:
+                left.append("ONTAP FlexVol %s (lookup failed: %s)"
+                            % (pool_name, exc))
+                continue
+            if not volume:
+                continue
+            details = []
+            try:
+                snapshots = [
+                    snap.get("name") for snap in ontap.list_snapshots(pool_name)
+                    if snap.get("name")
+                ]
+                if snapshots:
+                    details.append("snapshots=%s" % sorted(snapshots))
+            except Exception as exc:
+                details.append("snapshot lookup failed: %s" % exc)
+            if cls.PROTOCOL.upper() == "ISCSI":
+                try:
+                    luns = [
+                        lun.get("name") for lun in ontap.list_luns_in_volume(
+                            cls.svm_name, pool_name) if lun.get("name")
+                    ]
+                    if luns:
+                        details.append("luns=%s" % sorted(luns))
+                except Exception as exc:
+                    details.append("LUN lookup failed: %s" % exc)
+            else:
+                try:
+                    files = ontap.list_files_in_volume(pool_name)
+                    if files:
+                        details.append("files=%s" % sorted(files))
+                except Exception as exc:
+                    details.append("file lookup failed: %s" % exc)
+            suffix = " (%s)" % "; ".join(details) if details else ""
+            left.append("ONTAP FlexVol %s%s" % (pool_name, suffix))
+        for maxiops in sorted(getattr(cls, "_qos_policy_iops", None) or ()):
+            name = "cs_0_to_%d_iops_%s" % (
+                maxiops, str(cls.svm_name).replace(".", "_"))
+            try:
+                policy = ontap.get_qos_policy(cls.svm_name, name)
+                if policy:
+                    left.append("ONTAP QoS policy %s (object_count=%s)"
+                                % (name, policy.get("object_count")))
+            except Exception as exc:
+                left.append("ONTAP QoS policy %s (lookup failed: %s)"
+                            % (name, exc))
+        return left
 
     @classmethod
     def _stop_and_expunge_vm(cls, vm_id):
@@ -1066,7 +1266,11 @@ class OntapSnapshotBase(OntapTestBase):
 
     def _volume_snapshot_listed(self, snap_id):
         listed = Snapshot.list(self.apiClient, id=snap_id, listall=True) or []
-        return any(getattr(item, "id", None) == snap_id for item in listed)
+        return any(
+            getattr(item, "id", None) == snap_id
+            and (getattr(item, "state", "") or "").lower() != "destroyed"
+            for item in listed
+        )
 
     def _wait_until_gone(self, still_there, msg, timeout=180):
         deadline = time.time() + timeout
@@ -1301,9 +1505,188 @@ class OntapSnapshotBase(OntapTestBase):
                              % (p.name, sorted(added), sorted(removed)))
         return message
 
+    def _qos_disk_offering(self, disksize, maxiops, storage_tag=None):
+        """Max-only QoS disk offering, the same way the migration suite builds one.
+
+        The API rejects a minimum of 0, so the offering is created with
+        min = max and min_iops is then set to 0 in the database.
+        """
+        data = {
+            "name": "ontap-snap-qos-%d-%d" % (maxiops, random.randint(0, 999999)),
+            "displaytext": "ONTAP snapshot QoS disk",
+            "disksize": disksize,
+            "storagetype": "shared",
+            "tags": storage_tag or self.__class__.pool_tags,
+            "miniops": maxiops,
+            "maxiops": maxiops,
+        }
+        offering = DiskOffering.create(self.apiClient, data)
+        self.__class__.dbConnection.execute(
+            "UPDATE disk_offering SET min_iops = 0 WHERE uuid = %s",
+            params=(offering.id,))
+        self.__class__._cleanup.append(offering)
+        self.__class__._qos_policy_iops.add(int(maxiops))
+        return offering
+
+    def _assert_volume_qos(self, volume, protocol, pool, miniops, maxiops):
+        """Check CloudStack IOPS and the ONTAP QoS policy of a volume.
+
+        miniops is the value requested on the offering. Max-only storage
+        persists 0, so the volume and the policy are checked against 0.
+        """
+        current = self._get_cs_volume(volume.id)
+        self.assertIsNotNone(current, "Volume %s is not listed" % volume.id)
+        self.assertEqual(int(current.miniops or 0), 0)
+        self.assertEqual(int(current.maxiops or 0), maxiops)
+        expected = "cs_0_to_%d_iops_%s" % (
+            maxiops, str(self.__class__.svm_name).replace(".", "_"))
+        record = self._qos_backend_record(current, pool.name, protocol)
+        policy = (record or {}).get("qos_policy") or {}
+        seen = policy.get("name") if isinstance(policy, dict) else policy
+        self.assertEqual(
+            seen, expected,
+            "Volume %s on %s has QoS %s, expected %s"
+            % (volume.id, pool.name, seen, expected))
+        return current
+
+    def _assert_source_data_qos(self):
+        """The QoS DATA volume still has its offering's max-only policy."""
+        return self._assert_volume_qos(
+            self.__class__.qos_volume, self.PROTOCOL.upper(), self.__class__.pool,
+            0, SNAPSHOT_QOS_MAX_IOPS)
+
+    def _require_qos_vm(self):
+        """VM-Q is deployed with a QoS ROOT disk and reachable over SSH."""
+        vm = self.__class__.qos_vm
+        if vm is None or self.__class__.qos_vm_ssh is None:
+            self.skipTest("QoS VM not deployed — the QoS VM test must pass first")
+        self._start_vm(vm.id)
+        return vm
+
+    def _require_qos_data_attached(self, vm):
+        """The QoS DATA volume is attached to the given QoS VM."""
+        if self.__class__.qos_volume is None or self.__class__.qos_dev is None:
+            self.skipTest("QoS DATA volume not prepared; the QoS preparation test must pass first")
+        vols = self.apiClient.listVolumes(_list_vols_cmd(self.__class__.qos_volume.id)) or []
+        self.assertTrue(vols and getattr(vols[0], "virtualmachineid", None) == vm.id,
+                        "QoS DATA volume must be attached to VM %s before this step" % vm.id)
+
+    def _write_qos_marker(self, token):
+        """Write the marker on the QoS DATA volume through VM-Q."""
+        self._clone_marker("qos_vm", self.__class__.qos_dev, write=token)
+
+    def _deploy_qos_vm(self, attr):
+        """Deploy a VM whose ROOT disk has the QoS ROOT offering, and open its SSH port.
+
+        The VM is stored on the class as ``attr``, its SSH address as ``attr + "_ssh"``.
+        """
+        if self.__class__.template_id is None:
+            self.skipTest("No ready user KVM template available — "
+                          "waiting for template download to complete")
+        self.assertIsNotNone(self.__class__.root_disk_offering_id,
+                             "No QoS ROOT offering; the suite must set WITH_QOS")
+        self.assertIsNotNone(self.__class__.network_id,
+                             "QoS VMs need the guest network for SSH")
+        cmd = deployVirtualMachineAPI.deployVirtualMachineCmd()
+        cmd.zoneid = self.zone.id
+        cmd.templateid = self.__class__.template_id
+        cmd.serviceofferingid = self.__class__.service_offering_id
+        cmd.account = self.account.name
+        cmd.domainid = self.domain.id
+        cmd.networkids = self.__class__.network_id
+        cmd.overridediskofferingid = self.__class__.root_disk_offering_id
+        vm = self._deploy_vm(cmd)
+        self.assertIsNotNone(vm, "deployVirtualMachine returned None for %s" % attr)
+        setattr(self.__class__, attr, vm)
+        self._poll_vm_state(vm.id, "Running", timeout=900)
+        root = self._root_volume_for_vm(vm.id)
+        self.assertEqual(getattr(root, "storageid", None), self.__class__.pool.id,
+                         "%s ROOT is not on the ONTAP test pool" % attr)
+        self._assert_volume_qos(root, self.PROTOCOL, self.__class__.pool,
+                                0, ROOT_QOS_MAX_IOPS)
+        host, port, _ = open_ssh_port(self.apiClient, vm.id, self.__class__.network_id)
+        setattr(self.__class__, attr + "_ssh", (host, port))
+        token = new_token("qos-vm-ssh-access-test")
+        self._write_marker(token, which=attr)
+        self._assert_marker(token, which=attr, msg="%s access" % attr)
+
+    def _destroy_qos_vms(self):
+        """Destroy VM-R and VM-Q, so the QoS DATA volume is detached before it is deleted."""
+        for attr in ("qos_vm2", "qos_vm"):
+            vm = getattr(self.__class__, attr)
+            if vm is None:
+                continue
+            self._stop_and_expunge_vm(vm.id)
+            setattr(self.__class__, attr, None)
+            setattr(self.__class__, attr + "_ssh", None)
+
+    def step_qos_prepare_vm_and_data_volume(self):
+        """Body of the QoS preparation test: deploy VM-Q, create the QoS DATA volume,
+        attach it to VM-Q, format it and write a marker."""
+        self._deploy_qos_vm("qos_vm")
+        vm = self.__class__.qos_vm
+        pool = self.__class__.pool
+        self.assertIsNotNone(self.__class__.qos_data_offering_id,
+                             "No QoS data offering; the suite must set WITH_QOS")
+        cmd = createVolumeAPI.createVolumeCmd()
+        cmd.name = "%sqos_%d" % (self._vol_name_prefix, random.randint(100000, 999999))
+        cmd.diskofferingid = self.__class__.qos_data_offering_id
+        cmd.zoneid = self.zone.id
+        cmd.storageid = pool.id
+        cmd.account = self.account.name
+        cmd.domainid = self.domain.id
+        vol = self.apiClient.createVolume(cmd)
+        self.assertIsNotNone(vol, "createVolume returned None for the QoS DATA volume")
+        self.__class__.qos_volume = vol
+        dev = self._attach_clone(vol, vm.id, "qos_vm")
+        self.__class__.qos_dev = dev
+        with self._guest("qos_vm") as guest:
+            guest.run("mkfs.ext3 -F -q /dev/%s" % dev)
+        self._write_qos_marker(new_token("qos-source-ready"))
+        self._assert_source_data_qos()
+
+    def _assert_data_clone_metadata(self, clone, src):
+        """A DATA-snapshot clone keeps the source's type, pool, offering and size.
+
+        The format is RAW on iSCSI and QCOW2 on NFS3, and no cloneOfSnapshot
+        detail is left on the clone's volume record.
+        """
+        cloned = self._get_cs_volume(clone.id)
+        self.assertIsNotNone(cloned, "Clone not listed in CloudStack")
+        self.assertEqual(getattr(cloned, "type", None), "DATADISK",
+                         "Clone type is %r, expected DATADISK" % getattr(cloned, "type", None))
+        self.assertEqual(getattr(cloned, "storageid", None), self.__class__.pool.id,
+                         "Clone is not on the ONTAP test pool")
+        self.assertEqual(cloned.diskofferingid, src.diskofferingid,
+                         "Clone disk offering %s, expected source offering %s"
+                         % (cloned.diskofferingid, src.diskofferingid))
+        self.assertEqual(int(cloned.size), int(src.size),
+                         "Clone size %s, expected %s" % (cloned.size, src.size))
+        expected = "RAW" if self._is_iscsi() else "QCOW2"
+        self.assertEqual(self._db_volume_format(clone.id), expected,
+                         "Clone is not %s in the volumes table" % expected)
+        rows = self.__class__.dbConnection.execute(
+            "SELECT id FROM volumes WHERE uuid = %s", params=(clone.id,))
+        self.assertTrue(rows, "No volumes row for uuid %s" % clone.id)
+        leftover = self.__class__.dbConnection.execute(
+            "SELECT id FROM volume_details WHERE volume_id = %s AND name = %s",
+            params=(rows[0][0], "cloneOfSnapshot"))
+        self.assertFalse(leftover, "cloneOfSnapshot detail was left on the clone volume")
+
     def _cs_volume(self, vol_id):
-        vols = self.apiClient.listVolumes(_list_vols_cmd(vol_id)) or []
-        return vols[0] if vols else None
+        """Return the CloudStack volume record for vol_id, or None."""
+        return self._get_cs_volume(vol_id)
+
+    def _assert_policy_absent(self, maxiops, timeout=60):
+        """No ONTAP QoS policy exists for this max-only IOPS value."""
+        name = "cs_0_to_%d_iops_%s" % (
+            maxiops, str(self.__class__.svm_name).replace(".", "_"))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.ontap.get_qos_policy(self.svm_name, name) is None:
+                return
+            time.sleep(5)
+        self.fail("ONTAP policy %s is still present" % name)
 
     def _take_volume_snapshot_when_accepted(self, volume_id, attempts=6, pause=15):
         """_take_volume_snapshot, retried while ONTAP refuses it because clones back a snapshot."""
@@ -1327,8 +1710,11 @@ class OntapSnapshotBase(OntapTestBase):
                     "Could not delete volume snapshot %s after retries; "
                     "leaving it registered for teardown: %s", snap_id, exc)
                 return
+        names = set(self._created_ontap_snaps)
         self._wait_until_gone(lambda: self._volume_snapshot_listed(snap_id),
                               "Volume snapshot %s still listed after delete" % snap_id)
+        self._wait_ontap_snaps_gone(names)
+        self._created_ontap_snaps -= names
         if snap_id in self._volume_snapshot_ids:
             self._volume_snapshot_ids.remove(snap_id)
         self.__class__._all_volume_snapshot_ids.discard(snap_id)
@@ -1693,6 +2079,7 @@ class OntapSnapshotBase(OntapTestBase):
             self.assertIsNotNone(self.__class__.pool,
                                  "Pool absent — test_01 must pass first")
 
+        self._destroy_qos_vms()
         self._destroy_second_vm()
         vm = self.__class__.vm
         vol = self.__class__.volume
@@ -1709,6 +2096,14 @@ class OntapSnapshotBase(OntapTestBase):
 
         if pool is not None:
             pool_name = pool.name
+
+            qos_vol = self.__class__.qos_volume
+            if qos_vol is not None:
+                qos_del = deleteVolumeAPI.deleteVolumeCmd()
+                qos_del.id = qos_vol.id
+                self.apiClient.deleteVolume(qos_del)
+                self.__class__.qos_volume = None
+                self.__class__.qos_dev = None
 
             if vol is not None:
                 del_cmd = deleteVolumeAPI.deleteVolumeCmd()
