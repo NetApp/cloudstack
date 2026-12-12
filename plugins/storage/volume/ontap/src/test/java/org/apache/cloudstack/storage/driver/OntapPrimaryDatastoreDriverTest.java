@@ -280,7 +280,7 @@ class OntapPrimaryDatastoreDriverTest {
         assertFalse(driver.canCopy(srcVolume, destVolume));
 
         destDetails.put(OntapStorageConstants.SVM_UUID, "svm-uuid");
-        when(destPool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(destPool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         assertFalse(driver.canCopy(srcVolume, destVolume));
 
         when(srcVolume.getState()).thenReturn(Volume.State.Ready);
@@ -410,7 +410,7 @@ class OntapPrimaryDatastoreDriverTest {
         when(volumeInfo.getId()).thenReturn(100L);
         when(storagePoolDao.findById(1L)).thenReturn(storagePool);
         when(storagePool.getId()).thenReturn(1L);
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(storagePool.getHypervisor()).thenReturn(Hypervisor.HypervisorType.KVM);
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
@@ -511,7 +511,7 @@ class OntapPrimaryDatastoreDriverTest {
 
         when(storagePoolDao.findById(1L)).thenReturn(storagePool);
         when(storagePool.getId()).thenReturn(1L);
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(storagePool.getHypervisor()).thenReturn(Hypervisor.HypervisorType.KVM);
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
@@ -554,7 +554,7 @@ class OntapPrimaryDatastoreDriverTest {
 
         when(storagePoolDao.findById(1L)).thenReturn(storagePool);
         when(storagePool.getId()).thenReturn(1L);
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(storagePool.getHypervisor()).thenReturn(Hypervisor.HypervisorType.VMware);
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
@@ -784,7 +784,7 @@ class OntapPrimaryDatastoreDriverTest {
         when(storagePool.getId()).thenReturn(1L);
         when(storagePool.getScope()).thenReturn(ScopeType.CLUSTER);
         when(storagePool.getPath()).thenReturn("iqn.1992-08.com.netapp:sn.123456");
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
 
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
@@ -836,7 +836,7 @@ class OntapPrimaryDatastoreDriverTest {
         when(storagePool.getId()).thenReturn(1L);
         when(storagePool.getScope()).thenReturn(ScopeType.CLUSTER);
         when(storagePool.getPath()).thenReturn("iqn.1992-08.com.netapp:sn.123456");
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
 
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
@@ -887,7 +887,7 @@ class OntapPrimaryDatastoreDriverTest {
         when(storagePool.getId()).thenReturn(1L);
         when(storagePool.getScope()).thenReturn(ScopeType.CLUSTER);
         when(storagePool.getPath()).thenReturn("iqn.1992-08.com.netapp:sn.123456");
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
 
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
@@ -1689,7 +1689,7 @@ class OntapPrimaryDatastoreDriverTest {
         stubVolumeCloneFromSnapshot(5368709120L, 5368709120L, ProtocolType.NFS3.name());
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
         storagePoolDetails.put(OntapStorageConstants.VOLUME_UUID, "flex-uuid");
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(volumeInfo.getUuid()).thenReturn("new-volume-uuid");
         when(volumeInfo.getVolumeType()).thenReturn(Volume.Type.DATADISK);
         when(volumeInfo.getMinIops()).thenReturn(100L);
@@ -1830,7 +1830,7 @@ class OntapPrimaryDatastoreDriverTest {
     void testCreateAsync_VolumeClonedFromSnapshot_NfsSuccess() {
         stubVolumeCloneFromSnapshot(5368709120L, 5368709120L, ProtocolType.NFS3.name());
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(volumeInfo.getUuid()).thenReturn("new-volume-uuid");
 
         CloudStackVolume cloned = new CloudStackVolume();
@@ -1981,7 +1981,7 @@ class OntapPrimaryDatastoreDriverTest {
     void testCreateAsync_VolumeClonedFromSnapshot_NfsGrowsWhenOfferingIsLarger() {
         stubVolumeCloneFromSnapshot(5368709120L, 21474836480L, ProtocolType.NFS3.name());
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(volumeInfo.getUuid()).thenReturn("new-volume-uuid");
 
         CloudStackVolume cloned = new CloudStackVolume();
@@ -2230,7 +2230,7 @@ class OntapPrimaryDatastoreDriverTest {
     void testCreateAsync_VolumeClonedFromTemplateNFS_ClonesFile() {
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
         stubVolumeCloneFromTemplate(5368709120L, 5368709120L);
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(volumeInfo.getUuid()).thenReturn("volume-uuid");
         when(templatePoolRef.getInstallPath()).thenReturn("template-uuid");
 
@@ -2293,7 +2293,7 @@ class OntapPrimaryDatastoreDriverTest {
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
         storagePoolDetails.put(OntapStorageConstants.VOLUME_UUID, "flex-uuid");
         stubVolumeCloneFromTemplate(5368709120L, 5368709120L);
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(volumeInfo.getUuid()).thenReturn("volume-uuid");
         when(volumeInfo.getVolumeType()).thenReturn(Volume.Type.ROOT);
         when(volumeInfo.getMinIops()).thenReturn(100L);
@@ -2992,7 +2992,7 @@ class OntapPrimaryDatastoreDriverTest {
         when(volumeInfo.getMaxIops()).thenReturn(200L);
         when(storagePoolDao.findById(1L)).thenReturn(storagePool);
         when(storagePool.getId()).thenReturn(1L);
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         when(storagePool.getHypervisor()).thenReturn(Hypervisor.HypervisorType.KVM);
         lenient().when(storagePool.getCapacityIops()).thenReturn(null);
         when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(storagePoolDetails);
@@ -3350,7 +3350,7 @@ class OntapPrimaryDatastoreDriverTest {
 
     @Test
     void testIsStorageSupportHA_ReturnsTrue() {
-        assertTrue(driver.isStorageSupportHA(Storage.StoragePoolType.NetworkFilesystem));
+        assertTrue(driver.isStorageSupportHA(Storage.StoragePoolType.OntapNFS));
     }
 
     @Test
@@ -4062,7 +4062,7 @@ class OntapPrimaryDatastoreDriverTest {
         when(volumeInfo.getVolume()).thenReturn(temporarySnapshotCopyVolume());
         when(volumeInfo.getUuid()).thenReturn("tmp-volume-uuid");
         stubSnapshotCloneSource(ProtocolType.NFS3.name());
-        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
 
         CloudStackVolume cloned = new CloudStackVolume();
         FileInfo file = new FileInfo();
@@ -4447,7 +4447,7 @@ class OntapPrimaryDatastoreDriverTest {
             when(storagePool.getScope()).thenReturn(ScopeType.CLUSTER);
             when(storagePool.getClusterId()).thenReturn(1L);
             when(storagePool.getHypervisor()).thenReturn(Hypervisor.HypervisorType.KVM);
-            when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+            when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
             when(storagePoolDetailsDao.listDetailsKeyPairs(POOL_ID)).thenReturn(poolDetails);
 
             when(volumeInfo.getId()).thenReturn(VOLUME_ID);
@@ -4533,7 +4533,7 @@ class OntapPrimaryDatastoreDriverTest {
             assertTrue(driver.canHostAccessStoragePool(host, storagePool));
             assertTrue(driver.isVmInfoNeeded());
             assertTrue(driver.isVmTagsNeeded("any"));
-            assertTrue(driver.isStorageSupportHA(Storage.StoragePoolType.NetworkFilesystem));
+            assertTrue(driver.isStorageSupportHA(Storage.StoragePoolType.OntapNFS));
             assertTrue(driver.volumesRequireGrantAccessWhenUsed());
             assertNull(driver.getChapInfo(volumeInfo));
             assertNull(driver.getTO(volumeInfo));
@@ -4629,7 +4629,7 @@ class OntapPrimaryDatastoreDriverTest {
             String expectedPath = "/" + TARGET_IQN + "/" + WWID;
             verify(volumeVO).setPath(expectedPath);
             verify(volumeVO).set_iScsiName(expectedPath);
-            verify(volumeVO).setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+            verify(volumeVO).setPoolType(Storage.StoragePoolType.OntapNFS);
             verify(volumeVO).setPoolId(POOL_ID);
             verify(volumeDao).update(VOLUME_ID, volumeVO);
             verify(sanStrategy, never()).createAccessGroup(any(AccessGroup.class));
@@ -5618,11 +5618,11 @@ class OntapPrimaryDatastoreDriverTest {
             assertFalse(driver.canCopy(src, dest));
             when(destPool.getStorageProviderName()).thenReturn("NetApp ONTAP");
 
-            when(srcPool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+            when(srcPool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
             assertFalse(driver.canCopy(src, dest));
             when(srcPool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapiSCSI);
 
-            when(destPool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+            when(destPool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
             assertFalse(driver.canCopy(src, dest));
         }
 
@@ -6073,7 +6073,7 @@ class OntapPrimaryDatastoreDriverTest {
 
         private void givenNfs() {
             poolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
-            when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+            when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
         }
 
         private CreateCmdResult create(StorageStrategy strategy, DataObject object) {
@@ -6213,7 +6213,7 @@ class OntapPrimaryDatastoreDriverTest {
 
             assertTrue(result.isSuccess());
             assertEquals("vol-uuid", result.getPath());
-            verify(volumeVO).setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+            verify(volumeVO).setPoolType(Storage.StoragePoolType.OntapNFS);
             verify(volumeVO).setPoolId(POOL_ID);
             verify(volumeVO).setFormat(Storage.ImageFormat.QCOW2);
             verify(volumeDao).update(VOLUME_ID, volumeVO);

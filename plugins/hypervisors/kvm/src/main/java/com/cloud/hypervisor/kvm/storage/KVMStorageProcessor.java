@@ -1447,7 +1447,7 @@ public class KVMStorageProcessor implements StorageProcessor {
      * Return data store URL from store
      */
     private String getDataStoreUrlFromStore(DataStoreTO store) {
-        List<StoragePoolType> supportedPoolType = List.of(StoragePoolType.NetworkFilesystem, StoragePoolType.Filesystem);
+        List<StoragePoolType> supportedPoolType = List.of(StoragePoolType.NetworkFilesystem, StoragePoolType.OntapNFS, StoragePoolType.Filesystem);
         if (!(store instanceof NfsTO) && (!(store instanceof PrimaryDataStoreTO) || !supportedPoolType.contains(((PrimaryDataStoreTO) store).getPoolType()))) {
             logger.error(String.format("Unsupported protocol, store: %s", store.getUuid()));
             throw new InvalidParameterValueException("unsupported protocol");
@@ -1461,7 +1461,7 @@ public class KVMStorageProcessor implements StorageProcessor {
             StoragePoolType poolType = ((PrimaryDataStoreTO)store).getPoolType();
             String psHost = ((PrimaryDataStoreTO) store).getHost();
             String psPath = ((PrimaryDataStoreTO) store).getPath();
-            if (StoragePoolType.NetworkFilesystem.equals(poolType)) {
+            if (StoragePoolType.NetworkFilesystem.equals(poolType) || StoragePoolType.OntapNFS.equals(poolType)) {
                 return "nfs://" + psHost + File.separator + psPath;
             } else if (StoragePoolType.Filesystem.equals(poolType)) {
                 return StoragePoolType.Filesystem.toString().toLowerCase() + "://" + psHost + File.separator + psPath;

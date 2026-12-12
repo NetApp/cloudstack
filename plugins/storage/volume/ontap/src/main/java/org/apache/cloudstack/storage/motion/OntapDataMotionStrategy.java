@@ -252,7 +252,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
                 if (sourceStoragePool.getId() == destStoragePool.getId()) {
                     continue;
                 }
-                boolean isNfsDestination = destStoragePool.getPoolType() == StoragePoolType.NetworkFilesystem;
+                boolean isNfsDestination = isOntapNfsPool(destStoragePool.getPoolType());
 
                 VolumeVO destVolume = duplicateVolumeOnAnotherStorage(srcVolume, destStoragePool);
                 VolumeInfo destVolumeInfo = _volumeDataFactory.getVolume(destVolume.getId(), destDataStore);
@@ -548,7 +548,13 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
     }
 
     private ImageFormat getImageFormatForPoolType(StoragePoolType poolType) {
-        return poolType == StoragePoolType.OntapiSCSI ? ImageFormat.RAW : ImageFormat.QCOW2;
+        if (poolType == StoragePoolType.OntapiSCSI) {
+            return ImageFormat.RAW;
+        }
+        if (poolType == StoragePoolType.OntapNFS) {
+            return ImageFormat.QCOW2;
+        }
+        throw new CloudRuntimeException("Unsupported pool type [" + poolType + "] for ONTAP image format resolution");
     }
 
     private VolumeVO duplicateVolumeOnAnotherStorage(Volume volume, StoragePoolVO storagePoolVO) {
@@ -613,7 +619,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
             return;
         }
         StoragePoolVO destPool = _storagePoolDao.findById(destVolumeInfo.getPoolId());
-        if (destPool == null || destPool.getPoolType() != StoragePoolType.NetworkFilesystem
+        if (destPool == null || !isOntapNfsPool(destPool.getPoolType())
                 || !DataStoreProvider.ONTAP_PLUGIN_NAME.equals(destPool.getStorageProviderName())) {
             return;
         }
@@ -676,7 +682,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
     }
 
     private String getVolumeIdentifier(VolumeInfo volumeInfo, StoragePoolVO storagePoolVO) {
-        if (storagePoolVO != null && storagePoolVO.getPoolType() == StoragePoolType.NetworkFilesystem) {
+        if (storagePoolVO != null && isOntapNfsPool(storagePoolVO.getPoolType())) {
             return volumeInfo.getUuid();
         }
         return volumeInfo.get_iScsiName();
@@ -739,7 +745,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
         StoragePoolVO srcStoragePoolVO = _storagePoolDao.findById(srcVolumeInfo.getPoolId());
         StoragePoolVO destStoragePoolVO = _storagePoolDao.findById(destVolumeInfo.getPoolId());
         return srcStoragePoolVO != null && destStoragePoolVO != null
-                && srcStoragePoolVO.getPoolType() == StoragePoolType.NetworkFilesystem
+                && isOntapNfsPool(srcStoragePoolVO.getPoolType())
                 && isSupportedOntapMigrationPoolPair(srcStoragePoolVO, destStoragePoolVO);
     }
 
@@ -789,6 +795,10 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
                 && !srcProtocol.equalsIgnoreCase(destProtocol)) {
             throw new CloudRuntimeException("Cross-protocol migration between ONTAP storage pools is not supported.");
         }
+    }
+
+    private boolean isOntapNfsPool(StoragePoolType poolType) {
+        return poolType == StoragePoolType.OntapNFS;
     }
 
     private boolean isOntapPool(StoragePoolVO storagePoolVO) {

@@ -954,7 +954,7 @@ public class StorageManagerImpl extends ManagerBase implements StorageManager, C
         if (!pool.getHypervisor().equals(HypervisorType.KVM) && !pool.getHypervisor().equals((HypervisorType.Simulator))) {
             throw new InvalidParameterValueException("NFS options can only be set for the hypervisor type " + HypervisorType.KVM);
         }
-        if (!pool.getPoolType().equals(StoragePoolType.NetworkFilesystem)) {
+        if (!isLibvirtNfsPool(pool.getPoolType())) {
             throw new InvalidParameterValueException("NFS options can only be set on pool type " + StoragePoolType.NetworkFilesystem);
         }
         if (!pool.isInMaintenance()) {
@@ -1708,10 +1708,17 @@ public class StorageManagerImpl extends ManagerBase implements StorageManager, C
         return deleteDataStoreInternal(sPool, forced);
     }
 
+    /**
+     * OntapNFS is stored as its own pool type and mounted by libvirt as NETFS.
+     */
+    private boolean isLibvirtNfsPool(StoragePoolType type) {
+        return StoragePoolType.NetworkFilesystem.equals(type) || StoragePoolType.OntapNFS.equals(type);
+    }
+
     @Override
     public Pair<Map<String, String>, Boolean> getStoragePoolNFSMountOpts(StoragePool pool, Map<String, String> details) {
         boolean details_added = false;
-        if (!pool.getPoolType().equals(Storage.StoragePoolType.NetworkFilesystem)) {
+        if (!isLibvirtNfsPool(pool.getPoolType())) {
             return new Pair<>(details, details_added);
         }
 

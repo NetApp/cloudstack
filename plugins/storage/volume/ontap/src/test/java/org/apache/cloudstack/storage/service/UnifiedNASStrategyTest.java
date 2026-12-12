@@ -2723,7 +2723,7 @@ public class UnifiedNASStrategyTest {
         verify(nasFeignClient).cloneFile(anyString(), org.mockito.ArgumentMatchers.argThat(body ->
                 "flex-uuid".equals(body.getVolume().getUuid()) && "flexvol".equals(body.getVolume().getName())
                         && "src.qcow2".equals(body.getSourcePath()) && "dst.qcow2".equals(body.getDestinationPath())));
-        verify(volumeRow).setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+        verify(volumeRow).setPoolType(Storage.StoragePoolType.OntapNFS);
         verify(volumeRow).setPoolId(1L);
         verify(volumeRow).setPath("vol-uuid");
         verify(volumeDao).update(volumeRow.getId(), volumeRow);
@@ -2743,7 +2743,7 @@ public class UnifiedNASStrategyTest {
 
         assertEquals("vol-uuid", method.invoke(strategy, "1", volume));
 
-        verify(volumeRow).setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+        verify(volumeRow).setPoolType(Storage.StoragePoolType.OntapNFS);
         verify(volumeRow).setPoolId(1L);
         verify(volumeRow).setPath("vol-uuid");
         verify(volumeDao).update(100L, volumeRow);

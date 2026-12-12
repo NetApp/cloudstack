@@ -50,6 +50,7 @@ public class StorageTest {
         Assert.assertTrue(StoragePoolType.DatastoreCluster.isShared());
         Assert.assertTrue(StoragePoolType.Linstor.isShared());
         Assert.assertTrue(StoragePoolType.OntapiSCSI.isShared());
+        Assert.assertTrue(StoragePoolType.OntapNFS.isShared());
     }
 
     @Test
@@ -75,6 +76,7 @@ public class StorageTest {
         Assert.assertTrue(StoragePoolType.DatastoreCluster.supportsOverProvisioning());
         Assert.assertTrue(StoragePoolType.Linstor.supportsOverProvisioning());
         Assert.assertTrue(StoragePoolType.OntapiSCSI.supportsOverProvisioning());
+        Assert.assertTrue(StoragePoolType.OntapNFS.supportsOverProvisioning());
     }
 
     @Test

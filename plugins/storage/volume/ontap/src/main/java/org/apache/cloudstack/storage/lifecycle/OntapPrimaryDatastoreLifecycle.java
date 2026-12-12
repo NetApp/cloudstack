@@ -191,7 +191,7 @@ public class OntapPrimaryDatastoreLifecycle extends BasePrimaryDataStoreLifeCycl
         int port;
         switch (protocol) {
             case NFS3:
-                parameters.setType(Storage.StoragePoolType.NetworkFilesystem);
+                parameters.setType(Storage.StoragePoolType.OntapNFS);
                 path = OntapStorageConstants.SLASH + storagePoolName;
                 port = OntapStorageConstants.NFS3_PORT;
                 // Force NFSv3 for ONTAP managed storage to avoid NFSv4 ID mapping issues

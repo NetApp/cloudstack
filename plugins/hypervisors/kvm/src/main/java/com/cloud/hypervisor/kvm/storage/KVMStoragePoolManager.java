@@ -57,6 +57,14 @@ public class KVMStoragePoolManager {
     private final Map<String, StoragePoolInformation> _storagePools = new ConcurrentHashMap<String, StoragePoolInformation>();
     private final Map<String, StorageAdaptor> _storageMapper = new HashMap<String, StorageAdaptor>();
 
+    /**
+     * OntapNFS is mounted by libvirt as NETFS, the same way as NetworkFilesystem.
+     * Callers pass the database pool type, which stays OntapNFS.
+     */
+    private boolean isLibvirtNfsPool(StoragePoolType type) {
+        return type == StoragePoolType.NetworkFilesystem || type == StoragePoolType.OntapNFS;
+    }
+
     private StorageAdaptor getStorageAdaptor(StoragePoolType type) {
         // type can be null: LibVirtComputingResource:3238
         if (type == null) {
@@ -445,7 +453,7 @@ public class KVMStoragePoolManager {
 
     public synchronized boolean deleteStoragePool(StoragePoolType type, String uuid) {
         StorageAdaptor adaptor = getStorageAdaptor(type);
-        if (type == StoragePoolType.NetworkFilesystem) {
+        if (isLibvirtNfsPool(type)) {
             _haMonitor.removeStoragePool(uuid);
         }
         boolean deleteStatus = adaptor.deleteStoragePool(uuid);
@@ -458,7 +466,7 @@ public class KVMStoragePoolManager {
     public boolean deleteStoragePool(StoragePoolType type, String uuid, Map<String, String> details) {
         StorageAdaptor adaptor = getStorageAdaptor(type);
         boolean deleteStatus;
-        if (type == StoragePoolType.NetworkFilesystem) {
+        if (isLibvirtNfsPool(type)) {
             _haMonitor.unregisterStoragePool(uuid);
             deleteStatus = adaptor.deleteStoragePool(uuid);
         } else {

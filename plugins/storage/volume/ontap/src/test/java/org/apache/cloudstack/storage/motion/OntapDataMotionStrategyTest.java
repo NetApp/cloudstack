@@ -298,7 +298,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationDoesNotTagDestination() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
 
@@ -322,7 +322,7 @@ public class OntapDataMotionStrategyTest {
     @Test
     public void offlineMigrationFromOntapIscsiToNfsIsRejected() {
         OfflineMigrationTestContext context = configureOfflineMigration(true, "ISCSI", "NFS3", "svm1", null,
-                StoragePoolType.OntapiSCSI, StoragePoolType.NetworkFilesystem);
+                StoragePoolType.OntapiSCSI, StoragePoolType.OntapNFS);
         assertThrows(CloudRuntimeException.class, () ->
                 strategy.copyAsync(context.srcVolume, context.destVolume, (Host) null, context.callback));
         Mockito.verify(context.destVolume.getDataStore().getDriver(), Mockito.never())
@@ -364,7 +364,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationToOntapNfsUsesFileDiskAndUuidPath() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
 
@@ -423,7 +423,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationExpungesDestinationWhenGrantAccessFails() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doThrow(new CloudRuntimeException("grant failed")).when(volumeService)
                 .grantAccess(Mockito.eq(context.destVolume), Mockito.eq(context.destHost), Mockito.any());
 
@@ -436,7 +436,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationUnexpectedExceptionReportsFailureAndRollsBack() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         IllegalStateException unexpected = new IllegalStateException("unexpected state");
         Mockito.doThrow(unexpected).when(volumeService)
                 .grantAccess(Mockito.eq(context.destVolume), Mockito.eq(context.destHost), Mockito.any());
@@ -454,7 +454,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationUnexpectedExceptionWithoutMessageStillReportsFailure() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doThrow(new NullPointerException()).when(volumeService)
                 .grantAccess(Mockito.eq(context.destVolume), Mockito.eq(context.destHost), Mockito.any());
 
@@ -467,7 +467,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationTimeoutKeepsDestinationWhenVmIsRunningThere() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         VMInstanceVO vm = vmDao.findById(5L);
         Mockito.doReturn("i-5-VM").when(vm).getInstanceName();
         Mockito.doThrow(new OperationTimedoutException(null, SRC_HOST_ID, 0, 0, false)).when(agentManager)
@@ -486,7 +486,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationContinuesWhenQosReapplyFails() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         OntapPrimaryDatastoreDriver ontapDriver = Mockito.mock(OntapPrimaryDatastoreDriver.class);
         DataStore destStore = context.destVolume.getDataStore();
         Mockito.doReturn(ontapDriver).when(destStore).getDriver();
@@ -833,7 +833,7 @@ public class OntapDataMotionStrategyTest {
     private boolean offlineMigrationUsesCopyCommand(Map<String, String> srcDetails, Map<String, String> destDetails,
             StoragePoolType destPoolType) throws Exception {
         OfflineMigrationTestContext context = configureOfflineMigration(true, "NFS3", "NFS3", "svm1", null,
-                StoragePoolType.NetworkFilesystem, destPoolType);
+                StoragePoolType.OntapNFS, destPoolType);
         Mockito.doReturn(srcDetails).when(primaryDataStoreDao).getDetails(1L);
         Mockito.doReturn(destDetails).when(primaryDataStoreDao).getDetails(2L);
         Mockito.when(agentManager.send(Mockito.eq(context.host.getId()), Mockito.any(CopyCommand.class)))
@@ -870,37 +870,37 @@ public class OntapDataMotionStrategyTest {
     public void copyCommandIsUsedOnlyWhenBothPoolsShareClusterSvmProtocolAndType() throws Exception {
         Map<String, String> base = ontapDetails("10.0.0.1", "svm1", null, "NFS3");
 
-        assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.NetworkFilesystem));
+        assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.OntapNFS));
         // protocol comparison ignores case
-        assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "nfs3"), StoragePoolType.NetworkFilesystem));
+        assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "nfs3"), StoragePoolType.OntapNFS));
         // matching SVM UUIDs win even when the SVM names differ
         assertTrue(offlineMigrationUsesCopyCommand(ontapDetails("10.0.0.1", "a", "uuid-1", "NFS3"),
-                ontapDetails("10.0.0.1", "b", "uuid-1", "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails("10.0.0.1", "b", "uuid-1", "NFS3"), StoragePoolType.OntapNFS));
     }
 
     @Test
     public void migrateVolumeCommandIsUsedWhenPoolsDifferByClusterSvmOrType() throws Exception {
         Map<String, String> base = ontapDetails("10.0.0.1", "svm1", null, "NFS3");
 
-        assertFalse(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.2", "svm1", null, "NFS3"), StoragePoolType.NetworkFilesystem));
-        assertFalse(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm2", null, "NFS3"), StoragePoolType.NetworkFilesystem));
+        assertFalse(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.2", "svm1", null, "NFS3"), StoragePoolType.OntapNFS));
+        assertFalse(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm2", null, "NFS3"), StoragePoolType.OntapNFS));
         // UUID on one side only cannot be compared to a name
         assertFalse(offlineMigrationUsesCopyCommand(ontapDetails("10.0.0.1", "svm1", "uuid-1", "NFS3"),
-                ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.OntapNFS));
         assertFalse(offlineMigrationUsesCopyCommand(ontapDetails("10.0.0.1", "svm1", null, "NFS3"),
-                ontapDetails("10.0.0.1", "svm1", "uuid-1", "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails("10.0.0.1", "svm1", "uuid-1", "NFS3"), StoragePoolType.OntapNFS));
         // different UUIDs
         assertFalse(offlineMigrationUsesCopyCommand(ontapDetails("10.0.0.1", "svm1", "uuid-1", "NFS3"),
-                ontapDetails("10.0.0.1", "svm1", "uuid-2", "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails("10.0.0.1", "svm1", "uuid-2", "NFS3"), StoragePoolType.OntapNFS));
         // no SVM identity at all
         assertFalse(offlineMigrationUsesCopyCommand(ontapDetails("10.0.0.1", null, null, "NFS3"),
-                ontapDetails("10.0.0.1", null, null, "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails("10.0.0.1", null, null, "NFS3"), StoragePoolType.OntapNFS));
         // missing storage IP
         assertFalse(offlineMigrationUsesCopyCommand(ontapDetails(null, "svm1", null, "NFS3"),
-                ontapDetails(null, "svm1", null, "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails(null, "svm1", null, "NFS3"), StoragePoolType.OntapNFS));
         // missing protocol on the source
         assertFalse(offlineMigrationUsesCopyCommand(ontapDetails("10.0.0.1", "svm1", null, null),
-                ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.NetworkFilesystem));
+                ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.OntapNFS));
         // different pool types, same protocol string
         assertFalse(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.OntapiSCSI));
     }
@@ -909,8 +909,8 @@ public class OntapDataMotionStrategyTest {
     public void migrateVolumeCommandIsUsedWhenPoolDetailsAreUnavailable() throws Exception {
         Map<String, String> base = ontapDetails("10.0.0.1", "svm1", null, "NFS3");
 
-        assertFalse(offlineMigrationUsesCopyCommand(null, base, StoragePoolType.NetworkFilesystem));
-        assertFalse(offlineMigrationUsesCopyCommand(base, null, StoragePoolType.NetworkFilesystem));
+        assertFalse(offlineMigrationUsesCopyCommand(null, base, StoragePoolType.OntapNFS));
+        assertFalse(offlineMigrationUsesCopyCommand(base, null, StoragePoolType.OntapNFS));
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -919,7 +919,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFromNonKvmSourceHostIsRejected() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(HypervisorType.VMware).when(context.srcHost).getHypervisorType();
 
         CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class, () ->
@@ -932,13 +932,13 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFailsWhenSourceOrDestinationPoolIsUnknown() {
-        LiveMigrationTestContext missingSource = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext missingSource = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(primaryDataStoreDao).findById(1L);
         CloudRuntimeException noSource = assertThrows(CloudRuntimeException.class, () -> strategy.copyAsync(
                 missingSource.volumeMap, missingSource.vmTO, missingSource.srcHost, missingSource.destHost, missingSource.callback));
         assertTrue(noSource.getMessage().contains("is not associated with a storage pool"), noSource.getMessage());
 
-        LiveMigrationTestContext missingDest = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext missingDest = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(primaryDataStoreDao).findById(2L);
         CloudRuntimeException noDest = assertThrows(CloudRuntimeException.class, () -> strategy.copyAsync(
                 missingDest.volumeMap, missingDest.vmTO, missingDest.srcHost, missingDest.destHost, missingDest.callback));
@@ -947,7 +947,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFromManagedPoolToNonOntapPoolIsRejected() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         StoragePoolVO destPool = primaryDataStoreDao.findById(2L);
         Mockito.doReturn(DataStoreProvider.DEFAULT_PRIMARY).when(destPool).getStorageProviderName();
 
@@ -959,7 +959,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationBetweenOntapPoolsWithUnreadableDetailsIsRejectedWithMatchingRulesMessage() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(primaryDataStoreDao).getDetails(1L);
         Mockito.doReturn(null).when(primaryDataStoreDao).getDetails(2L);
 
@@ -972,7 +972,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationRejectsDestinationPoolsThatMixManagedAndUnmanaged() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         StoragePoolVO firstSrcPool = primaryDataStoreDao.findById(1L);
         Mockito.doReturn(false).when(firstSrcPool).isManaged();
 
@@ -1004,7 +1004,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationSkipsVolumesAlreadyOnTheDestinationPool() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         DataStore onlyDest = context.volumeMap.values().iterator().next();
         Mockito.doReturn(1L).when(onlyDest).getId();
 
@@ -1018,7 +1018,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationWithoutDisksOnVmLeavesDiskListUntouched() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(context.vmTO).getDisks();
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
@@ -1048,7 +1048,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationWithoutCpuSharesInPrepareAnswerLeavesDefault() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(new PrepareForMigrationAnswer(new PrepareForMigrationCommand(context.vmTO))).when(agentManager)
                 .send(Mockito.eq(DEST_HOST_ID), Mockito.any(PrepareForMigrationCommand.class));
 
@@ -1059,7 +1059,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationOfWindowsGuestIsFlaggedOnTheMigrateCommand() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         GuestOSCategoryVO windows = Mockito.mock(GuestOSCategoryVO.class);
         Mockito.doReturn("windows").when(windows).getName();
         Mockito.doReturn(windows).when(guestOsCategoryDao).findById(8L);
@@ -1071,7 +1071,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFailsWhenDestinationHostCannotPrepare() throws Exception {
-        LiveMigrationTestContext rejected = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext rejected = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Answer notPrepared = Mockito.mock(Answer.class);
         Mockito.doReturn(false).when(notPrepared).getResult();
         Mockito.doReturn("no capacity").when(notPrepared).getDetails();
@@ -1081,13 +1081,13 @@ public class OntapDataMotionStrategyTest {
         assertTrue(rejectedEx.getMessage().contains("no capacity"), rejectedEx.getMessage());
         Mockito.verify(volumeService).expungeVolumeAsync(rejected.destVolume);
 
-        LiveMigrationTestContext noAnswer = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext noAnswer = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(agentManager).send(Mockito.eq(DEST_HOST_ID), Mockito.any(PrepareForMigrationCommand.class));
         CloudRuntimeException noAnswerEx = assertThrows(CloudRuntimeException.class, () -> strategy.copyAsync(
                 noAnswer.volumeMap, noAnswer.vmTO, noAnswer.srcHost, noAnswer.destHost, noAnswer.callback));
         assertTrue(noAnswerEx.getMessage().contains("null answer returned"), noAnswerEx.getMessage());
 
-        LiveMigrationTestContext timedOut = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext timedOut = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doThrow(new OperationTimedoutException(null, DEST_HOST_ID, 0, 0, false)).when(agentManager)
                 .send(Mockito.eq(DEST_HOST_ID), Mockito.any(PrepareForMigrationCommand.class));
         CloudRuntimeException timedOutEx = assertThrows(CloudRuntimeException.class, () -> strategy.copyAsync(
@@ -1097,7 +1097,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFailsWhenMigrateCommandGetsNoAnswerAndRollsBackPreparation() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(agentManager).send(Mockito.eq(SRC_HOST_ID), Mockito.any(MigrateCommand.class));
 
         CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class, () ->
@@ -1113,7 +1113,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFailsWhenMigrateAnswerReportsFailure() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(new MigrateAnswer(null, false, "libvirt exploded", null)).when(agentManager)
                 .send(Mockito.eq(SRC_HOST_ID), Mockito.any(MigrateCommand.class));
 
@@ -1128,7 +1128,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationStillCleansUpWhenRollbackOfPreparationFails() throws Exception {
-        LiveMigrationTestContext failedAnswer = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext failedAnswer = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         PrepareForMigrationAnswer prepared = new PrepareForMigrationAnswer(new PrepareForMigrationCommand(failedAnswer.vmTO));
         Answer rollbackRefused = Mockito.mock(Answer.class);
         Mockito.doReturn(false).when(rollbackRefused).getResult();
@@ -1140,7 +1140,7 @@ public class OntapDataMotionStrategyTest {
                 failedAnswer.volumeMap, failedAnswer.vmTO, failedAnswer.srcHost, failedAnswer.destHost, failedAnswer.callback));
         Mockito.verify(volumeService).expungeVolumeAsync(failedAnswer.destVolume);
 
-        LiveMigrationTestContext throwing = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext throwing = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         PrepareForMigrationAnswer prepared2 = new PrepareForMigrationAnswer(new PrepareForMigrationCommand(throwing.vmTO));
         Mockito.doReturn(prepared2).doThrow(new IllegalStateException("rollback unreachable")).when(agentManager)
                 .send(Mockito.eq(DEST_HOST_ID), Mockito.any(PrepareForMigrationCommand.class));
@@ -1153,7 +1153,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFailureCleanupToleratesRevokeFailure() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doThrow(new CloudRuntimeException("grant failed")).when(volumeService)
                 .grantAccess(Mockito.eq(context.destVolume), Mockito.eq(context.destHost), Mockito.any());
         Mockito.doThrow(new CloudRuntimeException("revoke failed")).when(volumeService)
@@ -1167,7 +1167,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationTimeoutIsFatalWhenVmIsNotRunningOnDestination() throws Exception {
-        LiveMigrationTestContext notOn = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext notOn = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         VMInstanceVO vmRowA = vmDao.findById(5L);
         Mockito.doReturn("i-5-VM").when(vmRowA).getInstanceName();
         Mockito.doThrow(new OperationTimedoutException(null, SRC_HOST_ID, 0, 0, false)).when(agentManager)
@@ -1178,7 +1178,7 @@ public class OntapDataMotionStrategyTest {
                 notOn.volumeMap, notOn.vmTO, notOn.srcHost, notOn.destHost, notOn.callback));
         Mockito.verify(volumeService).expungeVolumeAsync(notOn.destVolume);
 
-        LiveMigrationTestContext unknown = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext unknown = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         VMInstanceVO vmRowB = vmDao.findById(5L);
         Mockito.doReturn("i-5-VM").when(vmRowB).getInstanceName();
         Mockito.doThrow(new OperationTimedoutException(null, SRC_HOST_ID, 0, 0, false)).when(agentManager)
@@ -1189,7 +1189,7 @@ public class OntapDataMotionStrategyTest {
                 unknown.volumeMap, unknown.vmTO, unknown.srcHost, unknown.destHost, unknown.callback));
         Mockito.verify(volumeService).expungeVolumeAsync(unknown.destVolume);
 
-        LiveMigrationTestContext notAnAnswer = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext notAnAnswer = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         VMInstanceVO vmRowC = vmDao.findById(5L);
         Mockito.doReturn("i-5-VM").when(vmRowC).getInstanceName();
         Mockito.doThrow(new OperationTimedoutException(null, SRC_HOST_ID, 0, 0, false)).when(agentManager)
@@ -1202,14 +1202,14 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationFailsWhenTargetsCannotBeConnectedOnDestinationHost() {
-        LiveMigrationTestContext noAnswer = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext noAnswer = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(null).when(agentManager).easySend(Mockito.eq(DEST_HOST_ID), Mockito.any(ModifyTargetsCommand.class));
         CloudRuntimeException noAnswerEx = assertThrows(CloudRuntimeException.class, () -> strategy.copyAsync(
                 noAnswer.volumeMap, noAnswer.vmTO, noAnswer.srcHost, noAnswer.destHost, noAnswer.callback));
         assertTrue(noAnswerEx.getMessage().contains("Unable to get an answer to the modify targets command"), noAnswerEx.getMessage());
         Mockito.verify(volumeService).expungeVolumeAsync(noAnswer.destVolume);
 
-        LiveMigrationTestContext refused = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext refused = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Answer refusal = Mockito.mock(Answer.class);
         Mockito.doReturn(false).when(refusal).getResult();
         Mockito.doReturn("target busy").when(refusal).getDetails();
@@ -1219,7 +1219,7 @@ public class OntapDataMotionStrategyTest {
         assertTrue(refusedEx.getMessage().contains("Unable to modify targets on host"), refusedEx.getMessage());
         assertTrue(refusedEx.getMessage().contains("target busy"), refusedEx.getMessage());
 
-        LiveMigrationTestContext wrongType = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext wrongType = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doReturn(new Answer(null, true, "ok")).when(agentManager)
                 .easySend(Mockito.eq(DEST_HOST_ID), Mockito.any(ModifyTargetsCommand.class));
         CloudRuntimeException wrongTypeEx = assertThrows(CloudRuntimeException.class, () -> strategy.copyAsync(
@@ -1240,7 +1240,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationReappliesQosOnceWhenFirstAttemptSucceeds() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         OntapPrimaryDatastoreDriver ontapDriver = configureOntapNfsDriver(context);
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
@@ -1250,7 +1250,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationRetriesQosReapplyAfterTransientFailure() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         OntapPrimaryDatastoreDriver ontapDriver = configureOntapNfsDriver(context);
         Mockito.doThrow(new CloudRuntimeException("transient")).doNothing().when(ontapDriver)
                 .applyQosPolicyToVolume(context.destVolume);
@@ -1263,7 +1263,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationStopsQosRetriesWhenInterrupted() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         OntapPrimaryDatastoreDriver ontapDriver = configureOntapNfsDriver(context);
         Mockito.doThrow(new CloudRuntimeException("transient")).when(ontapDriver).applyQosPolicyToVolume(context.destVolume);
         Thread.currentThread().interrupt();
@@ -1388,7 +1388,7 @@ public class OntapDataMotionStrategyTest {
     private OfflineMigrationTestContext configureOfflineMigration(boolean isSourceOntap, String destProtocol,
             String destSvmName, VirtualMachine vm) {
         return configureOfflineMigration(isSourceOntap, "NFS3", destProtocol, destSvmName, vm,
-                StoragePoolType.NetworkFilesystem, StoragePoolType.NetworkFilesystem);
+                StoragePoolType.OntapNFS, StoragePoolType.OntapNFS);
     }
 
     private OfflineMigrationTestContext configureOfflineMigration(boolean isSourceOntap, String srcProtocol,
@@ -1534,7 +1534,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationMarksVmStateAndDrivesDestinationVolumeThroughMigrationEvents() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
 
@@ -1551,7 +1551,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationPersistsDestinationRowWithOnlyDestinationPoolIdentity() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         VolumeVO sourceRow = volumeDao.findById(10L);
         setField(sourceRow, "id", 10L);
         sourceRow.setInstanceId(77L);
@@ -1573,21 +1573,21 @@ public class OntapDataMotionStrategyTest {
         assertNull(persisted.getFolder());
         assertEquals(9L, persisted.getPodId());
         assertEquals(2L, persisted.getPoolId());
-        assertEquals(StoragePoolType.NetworkFilesystem, persisted.getPoolType());
+        assertEquals(StoragePoolType.OntapNFS, persisted.getPoolType());
         assertEquals(1L, persisted.getLastPoolId());
         assertEquals(10L, persisted.getLastId());
     }
 
     @Test
     public void liveMigrationRecordsPoolTypesOnDiskInfoAndFlagsTheCommandAsManaged() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
 
         MigrateCommand command = captureMigrateCommand();
         MigrateDiskInfo diskInfo = command.getMigrateStorage().get("src-path");
-        assertEquals(StoragePoolType.NetworkFilesystem, diskInfo.getSourcePoolType());
-        assertEquals(StoragePoolType.NetworkFilesystem, diskInfo.getDestPoolType());
+        assertEquals(StoragePoolType.OntapNFS, diskInfo.getSourcePoolType());
+        assertEquals(StoragePoolType.OntapNFS, diskInfo.getDestPoolType());
         assertEquals(86400, command.getWait());
         assertTrue(command.isMigrateStorageManaged());
         assertEquals("vm-name", command.getVmName());
@@ -1610,7 +1610,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationToNfsNeverDisconnectsAnythingFromTheSourceHost() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
 
         strategy.copyAsync(context.volumeMap, context.vmTO, context.srcHost, context.destHost, context.callback);
 
@@ -1620,7 +1620,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void connectCommandForNfsDestinationCarriesPoolIdentityAndVolumeUuid() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         StoragePoolVO destPoolRow = poolRow(2L);
         Mockito.doReturn("10.1.1.2").when(destPoolRow).getHostAddress();
         Mockito.doReturn(2049).when(destPoolRow).getPort();
@@ -1635,7 +1635,7 @@ public class OntapDataMotionStrategyTest {
         assertEquals(1, connect.getTargets().size());
         Map<String, String> target = connect.getTargets().get(0);
         assertEquals("dest-uuid", target.get(ModifyTargetsCommand.IQN));
-        assertEquals("NetworkFilesystem", target.get(ModifyTargetsCommand.STORAGE_TYPE));
+        assertEquals("OntapNFS", target.get(ModifyTargetsCommand.STORAGE_TYPE));
         assertEquals("pool-uuid-2", target.get(ModifyTargetsCommand.STORAGE_UUID));
         assertEquals("10.1.1.2", target.get(ModifyTargetsCommand.STORAGE_HOST));
         assertEquals("2049", target.get(ModifyTargetsCommand.STORAGE_PORT));
@@ -1654,7 +1654,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void liveMigrationOnlyRewritesTheDiskMatchingTheMigratedVolume() {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         VolumeObjectTO otherVolumeTO = new VolumeObjectTO();
         otherVolumeTO.setId(99L);
         DiskTO otherDisk = new DiskTO();
@@ -1699,7 +1699,7 @@ public class OntapDataMotionStrategyTest {
 
     @Test
     public void failureBeforeDestinationIsPreparedDoesNotSendARollbackToTheHost() throws Exception {
-        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.NetworkFilesystem);
+        LiveMigrationTestContext context = configureLiveMigration("NFS3", StoragePoolType.OntapNFS);
         Mockito.doThrow(new CloudRuntimeException("grant failed")).when(volumeService)
                 .grantAccess(Mockito.eq(context.destVolume), Mockito.eq(context.destHost), Mockito.any());
 
@@ -1759,7 +1759,7 @@ public class OntapDataMotionStrategyTest {
         assertEquals("10.0.0.1", src.get(DiskTO.STORAGE_HOST));
         assertEquals("2049", src.get(DiskTO.STORAGE_PORT));
         assertEquals("src-iqn", src.get(DiskTO.IQN));
-        assertEquals("NetworkFilesystem", src.get(DiskTO.PROTOCOL_TYPE));
+        assertEquals("OntapNFS", src.get(DiskTO.PROTOCOL_TYPE));
         assertEquals("1000", src.get(DiskTO.VOLUME_SIZE));
         assertEquals("10.0.0.2", dest.get(DiskTO.STORAGE_HOST));
         assertEquals("3260", dest.get(DiskTO.STORAGE_PORT));

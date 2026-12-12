@@ -552,6 +552,7 @@ public class KVMBackupExportServiceImpl extends ManagerBase implements KVMBackup
         }
         switch (storagePool.getPoolType()) {
             case NetworkFilesystem:
+            case OntapNFS:
                 return String.format("/mnt/%s", storagePool.getUuid());
             case SharedMountPoint:
                 return storagePool.getPath();

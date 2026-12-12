@@ -3781,7 +3781,8 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
                 } else if (dataStore instanceof PrimaryDataStoreTO) {
                     //In order to support directly downloaded ISOs
                     PrimaryDataStoreTO primaryDataStoreTO = (PrimaryDataStoreTO) dataStore;
-                    if (primaryDataStoreTO.getPoolType().equals(StoragePoolType.NetworkFilesystem)) {
+                    if (primaryDataStoreTO.getPoolType().equals(StoragePoolType.NetworkFilesystem)
+                            || primaryDataStoreTO.getPoolType().equals(StoragePoolType.OntapNFS)) {
                         String psHost = primaryDataStoreTO.getHost();
                         String psPath = primaryDataStoreTO.getPath();
                         dataStoreUrl = "nfs://" + psHost + File.separator + psPath;
