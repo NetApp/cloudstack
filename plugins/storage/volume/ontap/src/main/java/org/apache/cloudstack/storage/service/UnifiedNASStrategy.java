@@ -655,7 +655,7 @@ public class UnifiedNASStrategy extends NASStrategy {
                 throw new CloudRuntimeException("Volume not found with id: " + volumeId);
             }
             String volumeUuid = volumeInfo.getUuid();
-            volume.setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+            volume.setPoolType(Storage.StoragePoolType.OntapNFS);
             volume.setPoolId(Long.parseLong(dataStoreId));
             volume.setPath(volumeUuid);  // Filename for qcow2 file
             volumeDao.update(volume.getId(), volume);
