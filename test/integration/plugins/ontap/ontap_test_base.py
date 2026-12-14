@@ -1088,8 +1088,12 @@ class OntapRestClient:
     # -- Consistency-group helpers (temporary CG used by multi-FlexVol VM
     # snapshots; see OntapVMSnapshotStrategy.createVmSnapshotsViaTemporaryCg)
 
-    def get_consistency_group(self, name):
+    def get_consistency_group(self, name, svm_name=None):
         """Return the ONTAP consistency-group record for *name*, or None.
+
+        Pass *svm_name* to restrict the lookup to a specific SVM and avoid
+        returning a CG from a different SVM on the same cluster that happens
+        to have the same name.
 
         The plugin creates one of these as a transaction boundary whenever a
         VM snapshot spans more than one FlexVolume, then deletes it right
@@ -1097,9 +1101,11 @@ class OntapRestClient:
         record after the VM snapshot call returns means the cleanup step
         failed to run.
         """
+        params = {"name": name, "fields": "name,uuid,svm"}
+        if svm_name:
+            params["svm.name"] = svm_name
         try:
-            data = self._get("/application/consistency-groups",
-                             params={"name": name, "fields": "name,uuid,svm"})
+            data = self._get("/application/consistency-groups", params=params)
         except Exception:
             return None
         records = data.get("records", [])

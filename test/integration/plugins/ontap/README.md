@@ -46,7 +46,7 @@ test/integration/plugins/ontap/
 ├── guest_ssh.py                  # Guest SSH (paramiko) for the VM workflow suites
 ├── setup_env.sh                  # venv: Marvin plus requirements.txt
 ├── requirements.txt              # setuptools, pyvmomi, paramiko pins
-├── TEST_CASES.md                 # Full test case reference table (290 tests)
+├── TEST_CASES.md                 # Full test case reference table (300 tests)
 ├── README.md                     # This file
 │
 ├── helpers/
@@ -407,7 +407,7 @@ another ONTAP pool is present.
 | NFS3 Zone-Scoped Pool | `nfs3/pool/test_zone_scoped_pool.py` | 6 | Zone-scoped pool create, grow and shrink with CloudStack/ONTAP/KVM verification, disable, enable, and delete, plus a pool created with capacity IOPS |
 | NFS3 Volume Lifecycle | `nfs3/volume/test_volume_lifecycle.py` | 5 | Volume is metadata-only; FlexVol unchanged on delete |
 | NFS3 QoS Offerings | `nfs3/qos/test_qos_offerings.py` | 29 | QoS policy on NFS files from disk offerings (max only, min and max, custom size, custom IOPS, provisioning types, shared policy, resize), compute offerings (fixed, own IOPS, bound disk, strict, custom, constrained), root plus data disks, rejected IOPS values, and a rejected resize that keeps the original policy; min IOPS apply on AFF and are rejected on FAS |
-| NFS3 VM + Volume Attach | `nfs3/instance/test_vm_volume_attach.py` | 33 | Full VM lifecycle with stopped-VM qcow2 grow, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses template cache, which survives VM delete; VM-snapshot edge cases: accepted memory snapshot (created then cleaned up) and a VM spanning two FlexVols via the temporary consistency-group flow |
+| NFS3 VM + Volume Attach | `nfs3/instance/test_vm_volume_attach.py` | 34 | Full VM lifecycle with stopped-VM qcow2 grow, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses template cache, which survives VM delete; VM-snapshot edge cases: memory snapshot accepted via hypervisor fallback; VM spanning two FlexVols via the temporary CG flow; stopped-VM multi-FlexVol snapshot; chain revert (newest→oldest) with data-marker verification; chained snapshot delete with ONTAP cleanup on both pools |
 | NFS3 Snapshot to Volume | `nfs3/volume/test_snapshot_to_volume.py` | 23 | Own VM setup, then volumes created from ROOT and DATA snapshots: attach, move between VMs, independence from the source, larger offering, rejects (offering, missing snapshot, disabled or second pool, missing metadata), delete-during-create |
 | NFS3 Snapshot to Template | `nfs3/template/test_snapshot_to_template.py` | 17 | Own setup (pool, data volume, VM) then templates created from ROOT and DATA snapshots: deploy and chain them, expunged source, attributes, rejects |
 | NFS3 Template Cache Negative | `nfs3/template/test_template_cache_negative.py` | 3 | Tag mismatch; undersized pool; out-of-band cache delete |
@@ -416,7 +416,7 @@ another ONTAP pool is present.
 | iSCSI Zone-Scoped Pool | `iscsi/pool/test_zone_scoped_pool.py` | 6 | Zone-scoped pool create, grow and shrink with CloudStack/ONTAP verification, disable, enable, and delete, plus a pool created with capacity IOPS |
 | iSCSI Volume Lifecycle | `iscsi/volume/test_volume_lifecycle.py` | 5 | LUN created per CS volume; LUN removed on delete |
 | iSCSI QoS Offerings | `iscsi/qos/test_qos_offerings.py` | 29 | Same 29 cases as the NFS3 suite, with the QoS policy checked on the ONTAP LUN |
-| iSCSI VM + Volume Attach | `iscsi/instance/test_vm_volume_attach.py` | 33 | Full VM lifecycle; stopped-VM LUN grow, LUN-map checks, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses `cs_tmpl_*` LUN cache; VM-snapshot edge cases: rejected memory snapshot and a VM spanning two FlexVols via the temporary consistency-group flow |
+| iSCSI VM + Volume Attach | `iscsi/instance/test_vm_volume_attach.py` | 34 | Full VM lifecycle; stopped-VM LUN grow, LUN-map checks, guest SSH, volume and VM snapshots; ROOT on tagged pool seeds/reuses `cs_tmpl_*` LUN cache; VM-snapshot edge cases: memory snapshot rejected (ONTAP strategy disk-only); VM spanning two FlexVols via the temporary CG flow; stopped-VM multi-FlexVol snapshot; chain revert (newest→oldest) with data-marker verification; chained snapshot delete with ONTAP cleanup on both pools |
 | iSCSI Snapshot to Volume | `iscsi/volume/test_snapshot_to_volume.py` | 24 | Own VM setup, then volumes created from ROOT and DATA snapshots: attach, move between VMs, independence from the source, larger offering, rejects (offering, missing snapshot, disabled or second pool, missing metadata, duplicate name), delete-during-create |
 | iSCSI Snapshot to Template | `iscsi/template/test_snapshot_to_template.py` | 17 | Own setup (pool, data volume, VM) then templates created from ROOT and DATA snapshots: deploy and chain them, expunged source, attributes, rejects |
 
@@ -474,7 +474,7 @@ bash test/integration/plugins/ontap/run_tests.sh iscsi_qos
 | `Lost connection to MySQL` | MySQL not accepting remote connections | Enable remote MySQL access (see Prerequisites §3) |
 | `sh: python: command not found` (repeated) | Marvin internal call — harmless on macOS | Ignore; Marvin Init still succeeds |
 | Pool state never reaches `Maintenance` | KVM agent not responding | Check `cloudstack-agent` on KVM host; verify host is connected in CloudStack UI |
-| iSCSI `test_24` error 530 | KVM guest does not ACK SCSI hot-unplug | Detach of the data LUN from a running VM; see TEST_CASES.md Suite 10 `test_24_detach_volume_from_vm` |
+| iSCSI `test_29` error 530 | KVM guest does not ACK SCSI hot-unplug | Detach of the data LUN from a running VM; see TEST_CASES.md Suite 10 `test_29_detach_volume_from_vm` |
 | ONTAP REST `401 Unauthorized` | Wrong credentials in `ontap.cfg` | Verify `username`/`password` under `ontap` section |
 | QoS suite on FAS: `createVolume` fails when a minimum IOPS is set | Expected: FAS supports only a maximum IOPS limit | None; the QoS cases assert this rejection on FAS and expect no policy left behind |
 | QoS VM cases skip with `No ready KVM template` / `Advanced zone has no guest network` | No ready template, routing host, or guest network for the QoS account | Run `setup_zone`, or wait for the template to download |

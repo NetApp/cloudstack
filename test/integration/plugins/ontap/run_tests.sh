@@ -98,6 +98,10 @@ ASUP_SUITES=(
     "ONTAP ASUP telemetry|asup|${ONTAP_DIR}/asup/test_asup_telemetry.py"
 )
 
+HOST_LISTENER_SUITES=(
+    "ONTAP host listener|host_listener|${ONTAP_DIR}/host_listener/test_host_listener.py"
+)
+
 record_results() {
     local tag="$1"
     local label="$2"
@@ -414,7 +418,7 @@ run_asup_batch() {
 run_single_suite_by_tag() {
     local want_tag="$1"
     local entry label tag file
-    for entry in "${ISCSI_SUITES[@]}" "${NFS3_SUITES[@]}" "${MIGRATION_SUITES[@]}" "${ASUP_SUITES[@]}"; do
+    for entry in "${ISCSI_SUITES[@]}" "${NFS3_SUITES[@]}" "${MIGRATION_SUITES[@]}" "${ASUP_SUITES[@]}" "${HOST_LISTENER_SUITES[@]}"; do
         IFS='|' read -r label tag file <<< "$entry"
         if [[ "$tag" == "$want_tag" ]]; then
             if [[ "$want_tag" == iscsi_* ]]; then
