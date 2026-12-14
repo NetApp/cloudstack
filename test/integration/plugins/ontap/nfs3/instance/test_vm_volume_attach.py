@@ -262,8 +262,8 @@ class TestOntapVMVolumeAttach(OntapTestBase):
     storage_ip = None
     ontap_username = None
     ontap_password = None
-    multi_flexvol_pool = None   # step 25 second FlexVol; kept through 28
-    multi_flexvol_volume = None
+    # pool2 / volume2 inherited from OntapTestBase; used for the second FlexVol
+    # created in step 25 and automatically cleaned up by super().tearDownClass().
     multi_flexvol_snap = None   # step 25 snapshot (snapshot_b); kept through 28
     multi_flexvol_snap_names_pool1 = None
     multi_flexvol_snap_names_pool2 = None
@@ -389,76 +389,13 @@ class TestOntapVMVolumeAttach(OntapTestBase):
                     cls._created_network_id = net.id
 
     @classmethod
-    def _delete_kept_multi_flexvol_state(cls):
-        """Safety net: clean up steps 23b-23f's state if a step failed
-        partway through, so a leaked second pool never blocks tearDownClass.
-        """
-        if cls.multi_flexvol_snap_e is not None:
-            try:
-                delete_with_lock_retry(
-                    lambda: VmSnapshot.deleteVMSnapshot(cls.apiClient, cls.multi_flexvol_snap_e.id))
-            except Exception as exc:
-                logger.warning("tearDownClass: VM snapshot (23e) %s: %s"
-                               % (cls.multi_flexvol_snap_e.id, exc))
-            cls.multi_flexvol_snap_e = None
-        cls.multi_flexvol_snap_names_pool1_e = None
-        cls.multi_flexvol_snap_names_pool2_e = None
-        cls.multi_flexvol_token_e = None
-        if cls.multi_flexvol_snap is not None:
-            try:
-                delete_with_lock_retry(
-                    lambda: VmSnapshot.deleteVMSnapshot(cls.apiClient, cls.multi_flexvol_snap.id))
-            except Exception as exc:
-                logger.warning("tearDownClass: VM snapshot %s: %s"
-                               % (cls.multi_flexvol_snap.id, exc))
-            cls.multi_flexvol_snap = None
-        if cls.multi_flexvol_volume is not None:
-            try:
-                detach_cmd = detachVolumeAPI.detachVolumeCmd()
-                detach_cmd.id = cls.multi_flexvol_volume.id
-                cls.apiClient.detachVolume(detach_cmd)
-            except Exception as exc:
-                logger.warning("tearDownClass: detach volume %s: %s"
-                               % (cls.multi_flexvol_volume.id, exc))
-            try:
-                delete_cmd = deleteVolumeAPI.deleteVolumeCmd()
-                delete_cmd.id = cls.multi_flexvol_volume.id
-                cls.apiClient.deleteVolume(delete_cmd)
-            except Exception as exc:
-                logger.warning("tearDownClass: delete volume %s: %s"
-                               % (cls.multi_flexvol_volume.id, exc))
-            cls.multi_flexvol_volume = None
-        if cls.multi_flexvol_pool is not None:
-            pool_id = cls.multi_flexvol_pool.id
-            try:
-                # Must be in Maintenance before deleteStoragePool will accept it
-                pools = list_storage_pools(cls.apiClient, id=pool_id) or []
-                if pools and pools[0].state != "Maintenance":
-                    mc = enableStorageMaintenance.enableStorageMaintenanceCmd()
-                    mc.id = pool_id
-                    cls.apiClient.enableStorageMaintenance(mc)
-                    deadline = time.time() + 120
-                    while time.time() < deadline:
-                        pools = list_storage_pools(cls.apiClient, id=pool_id) or []
-                        if pools and pools[0].state == "Maintenance":
-                            break
-                        time.sleep(5)
-                cmd = deleteStoragePoolAPI.deleteStoragePoolCmd()
-                cmd.id = pool_id
-                cmd.forced = True
-                cls.apiClient.deleteStoragePool(cmd)
-            except Exception as exc:
-                logger.warning("tearDownClass: delete pool %s: %s"
-                               % (pool_id, exc))
-            cls.multi_flexvol_pool = None
-        cls.multi_flexvol_snap_names_pool1 = None
-        cls.multi_flexvol_snap_names_pool2 = None
-        cls.multi_flexvol_token_before = None
-
-    @classmethod
     def tearDownClass(cls):
-        """Destroy the VMs first, then delegate pool/volume cleanup to super."""
-        cls._delete_kept_multi_flexvol_state()
+        """Destroy the VMs first, then delegate pool/volume cleanup to super.
+
+        VM snapshots must be deleted before the VMs are stopped/expunged.
+        pool2/volume2 (second FlexVol from step 25) are stored in the base-class
+        slots and cleaned up automatically by super().tearDownClass().
+        """
         cls._delete_kept_data_snapshot()
         cls._delete_kept_vm_snapshots()
         for vm in (cls.vm2, cls.vm):
@@ -602,14 +539,30 @@ class TestOntapVMVolumeAttach(OntapTestBase):
 
     @classmethod
     def _delete_kept_vm_snapshots(cls):
-        """Delete the step 15/16 snapshots when step 17 did not take them over."""
-        for snap in (cls.vm_snap_running, cls.vm_snap_stopped):
+        """Delete kept VM snapshots (steps 15/16 and 25/26) if not yet cleaned up.
+
+        multi_flexvol_snap_e (snapshot_c from step 26) and multi_flexvol_snap
+        (snapshot_b from step 25) must be deleted before the VMs are stopped,
+        so they are handled here alongside the step-15/16 snapshots.
+        pool2/volume2 are cleaned up by super().tearDownClass().
+        """
+        for snap in (cls.multi_flexvol_snap_e, cls.multi_flexvol_snap,
+                     cls.vm_snap_running, cls.vm_snap_stopped):
             if snap is None:
                 continue
             try:
-                delete_with_lock_retry(lambda: VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id))
+                delete_with_lock_retry(
+                    lambda: VmSnapshot.deleteVMSnapshot(cls.apiClient, snap.id))
             except Exception as exc:
                 logger.warning("tearDownClass: VM snapshot %s: %s" % (snap.id, exc))
+        cls.multi_flexvol_snap_e = None
+        cls.multi_flexvol_snap_names_pool1_e = None
+        cls.multi_flexvol_snap_names_pool2_e = None
+        cls.multi_flexvol_token_e = None
+        cls.multi_flexvol_snap = None
+        cls.multi_flexvol_snap_names_pool1 = None
+        cls.multi_flexvol_snap_names_pool2 = None
+        cls.multi_flexvol_token_before = None
         cls.vm_snap_running = None
         cls.vm_snap_stopped = None
         cls.token_s1 = None
@@ -1867,7 +1820,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self.assertIsNotNone(pool1, "Pool absent — test_01 must pass first")
 
         pool2 = self._create_pool()
-        self.__class__.multi_flexvol_pool = pool2
+        self.__class__.pool2 = pool2
         self.assertEqual(pool2.state, "Up",
                          "Second pool state should be 'Up', got '%s'" % pool2.state)
         self.assertNotEqual(
@@ -1881,7 +1834,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
                          % ontap_vol.get("state"))
 
         vol2 = self._create_volume(pool2.id)
-        self.__class__.multi_flexvol_volume = vol2
+        self.__class__.volume2 = vol2
         self.assertIsNotNone(vol2, "createVolume returned None")
 
         cmd = attachVolumeAPI.attachVolumeCmd()
@@ -1956,7 +1909,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
           - Temporary consistency group cleaned up after the call returns
         """
         vm = self._require_snapshot_vm(ssh=False)
-        pool2 = self.__class__.multi_flexvol_pool
+        pool2 = self.__class__.pool2
         self.assertIsNotNone(pool2, "Second pool absent — test_25 must pass first")
         self.assertIsNotNone(self.__class__.multi_flexvol_snap,
                              "snapshot_b absent — test_25 must pass first")
@@ -2038,7 +1991,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self.assertIsNotNone(snap_b, "snapshot_b absent — test_25 must pass first")
         snap_e = self.__class__.multi_flexvol_snap_e
         self.assertIsNotNone(snap_e, "snapshot_c absent — test_26 must pass first")
-        pool2 = self.__class__.multi_flexvol_pool
+        pool2 = self.__class__.pool2
         self.assertIsNotNone(pool2, "Second pool absent — test_25 must pass first")
 
         names_b_p1 = set(self.__class__.multi_flexvol_snap_names_pool1 or [])
@@ -2109,7 +2062,7 @@ class TestOntapVMVolumeAttach(OntapTestBase):
         self.assertIsNotNone(snap_b, "snapshot_b absent — test_25 must pass first")
         snap_e = self.__class__.multi_flexvol_snap_e
         self.assertIsNotNone(snap_e, "snapshot_c absent — test_26 must pass first")
-        pool2 = self.__class__.multi_flexvol_pool
+        pool2 = self.__class__.pool2
         self.assertIsNotNone(pool2, "Second pool absent — test_25 must pass first")
 
         names_b_p1 = set(self.__class__.multi_flexvol_snap_names_pool1 or [])
