@@ -453,6 +453,7 @@ class OntapSnapshotBase(OntapTestBase):
         cls.ontap = OntapRestClient(storage_ip, username, password)
         cls.svm_name = svm_name
         cls._vol_name_prefix = resource_prefix
+        cls.is_aff = cls.ontap.is_all_flash()
 
         cls._setup_cloudstack_resources(config, cls.testdata[TestData.account])
 
@@ -505,9 +506,10 @@ class OntapSnapshotBase(OntapTestBase):
         cls._cleanup.append(disk_offering)
         cls.disk_offering_id = disk_offering.id
         if cls.WITH_QOS:
-            # Max-only QoS offerings, the same way the migration suite builds
-            # them. The API rejects a minimum of 0, so each is created with
-            # min = max and min_iops is set to 0 in the database.
+            # Max-only QoS offerings. The CloudStack createDiskOffering API
+            # rejects a minimum IOPS of 0 ("The min IOPS must be greater than 0"),
+            # so each is created with min = max and min_iops is set to 0 in the
+            # database afterwards.
             qos_data_offering = DiskOffering.create(
                 cls.apiClient,
                 {
@@ -1505,41 +1507,39 @@ class OntapSnapshotBase(OntapTestBase):
                              % (p.name, sorted(added), sorted(removed)))
         return message
 
-    def _qos_disk_offering(self, disksize, maxiops, storage_tag=None):
-        """Max-only QoS disk offering, the same way the migration suite builds one.
+    def _qos_disk_offering(self, disksize, maxiops, miniops=0, storage_tag=None):
+        """QoS disk offering.
 
-        The API rejects a minimum of 0, so the offering is created with
-        min = max and min_iops is then set to 0 in the database.
+        When miniops is 0, CloudStack createDiskOffering API rejects it,
+        so min = max is sent and min_iops is set to 0 in MySQL.
+        When miniops > 0, the API accepts it directly.
         """
         data = {
-            "name": "ontap-snap-qos-%d-%d" % (maxiops, random.randint(0, 999999)),
+            "name": "ontap-snap-qos-%d-%d-%d" % (miniops, maxiops, random.randint(0, 999999)),
             "displaytext": "ONTAP snapshot QoS disk",
             "disksize": disksize,
             "storagetype": "shared",
             "tags": storage_tag or self.__class__.pool_tags,
-            "miniops": maxiops,
+            "miniops": maxiops if miniops == 0 else miniops,
             "maxiops": maxiops,
         }
         offering = DiskOffering.create(self.apiClient, data)
-        self.__class__.dbConnection.execute(
-            "UPDATE disk_offering SET min_iops = 0 WHERE uuid = %s",
-            params=(offering.id,))
+        if miniops == 0:
+            self.__class__.dbConnection.execute(
+                "UPDATE disk_offering SET min_iops = 0 WHERE uuid = %s",
+                params=(offering.id,))
         self.__class__._cleanup.append(offering)
         self.__class__._qos_policy_iops.add(int(maxiops))
         return offering
 
     def _assert_volume_qos(self, volume, protocol, pool, miniops, maxiops):
-        """Check CloudStack IOPS and the ONTAP QoS policy of a volume.
-
-        miniops is the value requested on the offering. Max-only storage
-        persists 0, so the volume and the policy are checked against 0.
-        """
+        """Check CloudStack IOPS and the ONTAP QoS policy of a volume."""
         current = self._get_cs_volume(volume.id)
         self.assertIsNotNone(current, "Volume %s is not listed" % volume.id)
-        self.assertEqual(int(current.miniops or 0), 0)
-        self.assertEqual(int(current.maxiops or 0), maxiops)
-        expected = "cs_0_to_%d_iops_%s" % (
-            maxiops, str(self.__class__.svm_name).replace(".", "_"))
+        self.assertEqual(int(current.miniops or 0), int(miniops or 0))
+        self.assertEqual(int(current.maxiops or 0), int(maxiops or 0))
+        expected = "cs_%d_to_%d_iops_%s" % (
+            int(miniops or 0), int(maxiops or 0), str(self.__class__.svm_name).replace(".", "_"))
         record = self._qos_backend_record(current, pool.name, protocol)
         policy = (record or {}).get("qos_policy") or {}
         seen = policy.get("name") if isinstance(policy, dict) else policy
@@ -1677,10 +1677,10 @@ class OntapSnapshotBase(OntapTestBase):
         """Return the CloudStack volume record for vol_id, or None."""
         return self._get_cs_volume(vol_id)
 
-    def _assert_policy_absent(self, maxiops, timeout=60):
-        """No ONTAP QoS policy exists for this max-only IOPS value."""
-        name = "cs_0_to_%d_iops_%s" % (
-            maxiops, str(self.__class__.svm_name).replace(".", "_"))
+    def _assert_policy_absent(self, maxiops, miniops=0, timeout=60):
+        """No ONTAP QoS policy exists for this IOPS value."""
+        name = "cs_%d_to_%d_iops_%s" % (
+            int(miniops), int(maxiops), str(self.__class__.svm_name).replace(".", "_"))
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.ontap.get_qos_policy(self.svm_name, name) is None:
@@ -2079,6 +2079,17 @@ class OntapSnapshotBase(OntapTestBase):
             self.assertIsNotNone(self.__class__.pool,
                                  "Pool absent — test_01 must pass first")
 
+        # Delete any remaining volume snapshots while the pool and volumes are still online
+        for snap_id in list(self.__class__._all_volume_snapshot_ids):
+            try:
+                if self._volume_snapshot_listed(snap_id):
+                    self._delete_volume_snapshot_with_retry(snap_id)
+                self.__class__._all_volume_snapshot_ids.discard(snap_id)
+            except Exception as exc:
+                logger.warning(
+                    "step_27_destroy_vm_and_cleanup: could not delete volume snapshot %s: %s",
+                    snap_id, exc)
+
         self._destroy_qos_vms()
         self._destroy_second_vm()
         vm = self.__class__.vm
@@ -2104,6 +2115,10 @@ class OntapSnapshotBase(OntapTestBase):
                 self.apiClient.deleteVolume(qos_del)
                 self.__class__.qos_volume = None
                 self.__class__.qos_dev = None
+
+            if self.WITH_QOS:
+                self._assert_policy_absent(ROOT_QOS_MAX_IOPS)
+                self._assert_policy_absent(SNAPSHOT_QOS_MAX_IOPS)
 
             if vol is not None:
                 del_cmd = deleteVolumeAPI.deleteVolumeCmd()

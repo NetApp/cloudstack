@@ -175,7 +175,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 **File:** `nfs3/volume/test_snapshot_to_volume.py`
 **Class:** `TestOntapNfs3SnapshotToVolume`
 **Tag:** `nfs3_snapshot_to_volume`
-**Total:** 30 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach, CloudStack/ONTAP checks, and QoS policy checks on clones (tests 23–30). Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
+**Total:** 32 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach, CloudStack/ONTAP checks, and QoS policy checks on clones (tests 23–32). Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
@@ -208,7 +208,9 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | 27 | `test_27_root_snapshot_larger_offering_gets_own_qos_policy` | Create a volume from a ROOT snapshot of VM-Q with a larger QoS disk offering | test_23 (`vm`) | Clone `Ready` at the larger size on that offering | Clone file carries the offering's maximum QoS policy; QoS DATA volume keeps its policy | positive |
 | 28 | `test_28_qos_clone_of_clone_snapshot_gets_qos_policy` | Snapshot a clone of the QoS DATA volume, then create a volume from that snapshot | test_23 (`qos_volume`) | Snapshot of the clone `BackedUp`; new volume `Ready` | New volume has its own file and the QoS offering's maximum policy | positive |
 | 29 | `test_29_qos_clone_delete_cleans_up_unused_qos_policy` | Create a volume from a ROOT snapshot of VM-Q with a unique QoS disk offering, then delete the clone | test_23 (`vm`) | Clone `Ready` with the unique offering; no longer listed after the delete | Clone gets its unique QoS policy while it exists; the policy is removed once unused; ROOT and QoS DATA volumes keep their policies | positive |
-| 30 | `test_30_destroy_vm_and_cleanup` | Destroy the VMs, delete the data volume and the pool | test_29 | VMs and volume no longer listed; pool no longer listed | FlexVol deleted; export policy deleted | cleanup |
+| 30 | `test_30_qos_clone_with_min_and_max_iops` | Clone a ROOT snapshot with a disk offering specifying both min and max IOPS | test_23 (`vm`) | On AFF: volume `Ready` with min and max IOPS and policy `cs_<min>_to_<max>_iops_<svm>`. On FAS: fails with FAS min-IOPS message; no volume record left | On AFF: FlexVol file carries `cs_<min>_to_<max>_iops_<svm>`. On FAS: no policy exists | positive on AFF, negative on FAS |
+| 31 | `test_31_reject_clone_exceeding_pool_capacity_iops` | Clone a ROOT snapshot with a min IOPS exceeding the pool's IOPS capacity | test_23 (`vm`) | Rejected with `Insufficient IOPS capacity`; no volume record left behind | No file added; no QoS policy created; skipped on FAS | negative (skipped on FAS) |
+| 32 | `test_32_destroy_vm_and_cleanup` | Destroy the VMs, delete the data volume and the pool | test_31 | VMs and volume no longer listed; pool no longer listed | FlexVol deleted; export policy deleted | cleanup |
 
 ---
 ## Suite 5b — NFS3 Snapshot to Template
@@ -380,7 +382,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 **File:** `iscsi/volume/test_snapshot_to_volume.py`
 **Class:** `TestOntapIscsiSnapshotToVolume`
 **Tag:** `iscsi_snapshot_to_volume`
-**Total:** 31 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach, CloudStack/ONTAP checks, and QoS policy checks on clones (tests 24–31). Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
+**Total:** 33 tests | **Scope:** dedicated create-volume-from-snapshot coverage for ROOT and DATA volume snapshots of a running VM, including attach, CloudStack/ONTAP checks, and QoS policy checks on clones (tests 24–33). Setup (01–06) and cleanup reuse the same steps. Run this suite in full.
 
 | # | Test method | Goal | Depends on | CloudStack success criteria | ONTAP success criteria | Type |
 | --- | ------------- | ------ | ------------ | ----------------------------- | ------------------------ | ------ |
@@ -414,7 +416,9 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | 28 | `test_28_root_snapshot_larger_offering_gets_own_qos_policy` | Create a volume from a ROOT snapshot of VM-Q with a larger QoS disk offering | test_24 (`vm`) | Clone `Ready` at the larger size on that offering | Clone LUN carries the offering's maximum QoS policy; QoS DATA volume keeps its policy | positive |
 | 29 | `test_29_qos_clone_of_clone_snapshot_gets_qos_policy` | Snapshot a clone of the QoS DATA volume, then create a volume from that snapshot | test_24 (`qos_volume`) | Snapshot of the clone `BackedUp`; new volume `Ready` as `RAW` | New volume has its own LUN and the QoS offering's maximum policy | positive |
 | 30 | `test_30_qos_clone_delete_cleans_up_unused_qos_policy` | Create a volume from a ROOT snapshot of VM-Q with a unique QoS disk offering, then delete the clone | test_24 (`vm`) | Clone `Ready` with the unique offering; no longer listed after the delete | Clone gets its unique QoS policy while it exists; the policy is removed once unused; ROOT and QoS DATA volumes keep their policies | positive |
-| 31 | `test_31_destroy_vm_and_cleanup` | Destroy the VMs, delete the QoS and data volumes and the pool | test_30 | VMs and volumes no longer listed; pool no longer listed | FlexVol and LUNs deleted | cleanup |
+| 31 | `test_31_qos_clone_with_min_and_max_iops` | Clone a ROOT snapshot with a disk offering specifying both min and max IOPS | test_24 (`vm`) | On AFF: volume `Ready` with min and max IOPS and policy `cs_<min>_to_<max>_iops_<svm>`. On FAS: fails with FAS min-IOPS message; no volume record left | On AFF: FlexVol LUN carries `cs_<min>_to_<max>_iops_<svm>`. On FAS: no policy exists | positive on AFF, negative on FAS |
+| 32 | `test_32_reject_clone_exceeding_pool_capacity_iops` | Clone a ROOT snapshot with a min IOPS exceeding the pool's IOPS capacity | test_24 (`vm`) | Rejected with `Insufficient IOPS capacity`; no volume record left behind | No LUN added; no QoS policy created; skipped on FAS | negative (skipped on FAS) |
+| 33 | `test_33_destroy_vm_and_cleanup` | Destroy the VMs, delete the QoS and data volumes and the pool | test_32 | VMs and volumes no longer listed; pool no longer listed | FlexVol and LUNs deleted | cleanup |
 
 ---
 ## Suite 10b — iSCSI Snapshot to Template
@@ -573,7 +577,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | NFS3 Volume Lifecycle | NFS3 | Cluster | 5 | ✅ |
 | NFS3 QoS Offerings | NFS3 | Cluster | 28 | 🆕 |
 | NFS3 VM + Volume Attach | NFS3 | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation |
-| NFS3 Snapshot to Volume | NFS3 | Cluster | 30 | ✅ |
+| NFS3 Snapshot to Volume | NFS3 | Cluster | 32 | ✅ |
 | NFS3 Snapshot to Template | NFS3 | Cluster | 17 | ✅ |
 | NFS3 Template Cache Negative | NFS3 | Cluster | 3 | 🆕 |
 | iSCSI Pool Lifecycle | iSCSI | Cluster | 21 | ✅ |
@@ -582,7 +586,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | iSCSI Volume Lifecycle | iSCSI | Cluster | 5 | ✅ |
 | iSCSI QoS Offerings | iSCSI | Cluster | 28 | 🆕 |
 | iSCSI VM + Volume Attach | iSCSI | Cluster | 29 | ⏳ resize and snapshot cases pending lab validation; detach limitation |
-| iSCSI Snapshot to Volume | iSCSI | Cluster | 31 | ✅ |
+| iSCSI Snapshot to Volume | iSCSI | Cluster | 33 | ✅ |
 | iSCSI Snapshot to Template | iSCSI | Cluster | 17 | ✅ |
 | iSCSI Template Cache Negative | iSCSI | Cluster | 3 | 🆕 |
-| **Total** | | | **304** | **Dedicated snapshot-to-volume and snapshot-to-template suites passed; resize and VM-suite snapshot cases pending lab validation** |
+| **Total** | | | **308** | **Dedicated snapshot-to-volume and snapshot-to-template suites passed; resize and VM-suite snapshot cases pending lab validation** |
