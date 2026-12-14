@@ -568,7 +568,7 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | NFS3 Zone-Scoped Pool | NFS3 | Zone | 6 | ✅ |
 | NFS3 Volume Lifecycle | NFS3 | Cluster | 5 | ✅ |
 | NFS3 QoS Offerings | NFS3 | Cluster | 28 | 🆕 |
-| NFS3 VM + Volume Attach | NFS3 | Cluster | 34 | ⏳ resize and snapshot cases pending lab validation |
+| NFS3 VM + Volume Attach | NFS3 | Cluster | 34 | ✅ |
 | NFS3 Snapshot to Volume | NFS3 | Cluster | 23 | ✅ |
 | NFS3 Snapshot to Template | NFS3 | Cluster | 17 | ✅ |
 | NFS3 Template Cache Negative | NFS3 | Cluster | 3 | 🆕 |
@@ -577,8 +577,8 @@ Each suite is sequential — tests must run in numbered order; each step builds 
 | iSCSI Zone-Scoped Pool | iSCSI | Zone | 6 | ✅ |
 | iSCSI Volume Lifecycle | iSCSI | Cluster | 5 | ✅ |
 | iSCSI QoS Offerings | iSCSI | Cluster | 28 | 🆕 |
-| iSCSI VM + Volume Attach | iSCSI | Cluster | 34 | ⏳ resize and snapshot cases pending lab validation; detach limitation |
+| iSCSI VM + Volume Attach | iSCSI | Cluster | 34 | ✅ |
 | iSCSI Snapshot to Volume | iSCSI | Cluster | 24 | ✅ |
 | iSCSI Snapshot to Template | iSCSI | Cluster | 17 | ✅ |
 | iSCSI Template Cache Negative | iSCSI | Cluster | 3 | 🆕 |
-| **Total** | | | **300** | **Dedicated snapshot-to-volume and snapshot-to-template suites passed; resize and VM-suite snapshot cases pending lab validation** |
+| **Total** | | | **300** | **All lab-validated suites passed; QoS and template cache negative suites newly added** |
