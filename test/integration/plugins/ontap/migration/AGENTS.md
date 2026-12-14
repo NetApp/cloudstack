@@ -156,6 +156,7 @@ Do not widen `handleLiveMigrationForKVM` for other vendors. Do not set
 | `live_storage` | `test_01_live_vm_with_storage_migration.py` (22 cases; 01–13 same cluster; 14–22 cross-cluster) |
 | `stopped_vm` | `test_02_stopped_vm_storage_migration.py` |
 | `volume_migration` | `test_03_volume_migration.py` |
+| `compute_only` | `test_04_compute_only_migration.py` (32 cases; 01–21 same cluster; 22–32 after the host split; live only, a Stopped VM cannot be compute-only migrated) |
 
 Same-cluster live needs **two Up hosts in Cluster1**. Cross-cluster needs one
 host in Cluster2. Tests chain VMs: if deploy fails, later cases SKIP.
@@ -189,6 +190,7 @@ export PYTHONUNBUFFERED=1
 bash test/integration/plugins/ontap/run_tests.sh live_storage
 bash test/integration/plugins/ontap/run_tests.sh stopped_vm
 bash test/integration/plugins/ontap/run_tests.sh volume_migration
+bash test/integration/plugins/ontap/run_tests.sh compute_only
 bash test/integration/plugins/ontap/run_tests.sh migration
 
 test/integration/plugins/ontap/.venv/bin/python -m py_compile \

@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -1252,7 +1253,7 @@ public class UnifiedNASStrategyTest {
                 21474836480L, null, null, null, false, "i-2-VM", null, false);
 
         when(volumeObject.getId()).thenReturn(100L);
-        when(volumeObject.getUuid()).thenReturn("volume-uuid");
+        when(volumeObject.getUuid()).thenReturn("volume-object-uuid");
         when(volumeObject.getpayload()).thenReturn(payload);
         when(volumeDao.findById(100L)).thenReturn(volumeVO);
         when(volumeVO.getPath()).thenReturn("volume-uuid");
@@ -1274,6 +1275,74 @@ public class UnifiedNASStrategyTest {
         assertEquals(5368709120L, command.getCurrentSize());
         assertEquals(21474836480L, command.getNewSize());
         assertEquals("i-2-VM", command.getInstanceName());
+        verify(nasFeignClient, never()).updateFile(anyString(), anyString(), anyString(), any(FileInfo.class));
+    }
+
+    @Test
+    public void testResizeCloudStackVolume_UsesClonedFileSizeAsCurrentSize() {
+        VolumeObject volumeObject = mock(VolumeObject.class);
+        VolumeVO volumeVO = mock(VolumeVO.class);
+        StoragePoolVO storagePool = mock(StoragePoolVO.class);
+        EndPoint endPoint = mock(EndPoint.class);
+
+        when(volumeObject.getId()).thenReturn(100L);
+        when(volumeObject.getUuid()).thenReturn("volume-object-uuid");
+        when(volumeDao.findById(100L)).thenReturn(volumeVO);
+        when(volumeVO.getPath()).thenReturn("volume-uuid");
+        when(volumeVO.getSize()).thenReturn(8589934592L);
+        when(volumeVO.getPoolId()).thenReturn(1L);
+        when(primaryDataStoreDao.findById(1L)).thenReturn(storagePool);
+        when(epSelector.select(volumeObject)).thenReturn(endPoint);
+        when(endPoint.sendMessage(any(ResizeVolumeCommand.class))).thenReturn(new Answer(null, true, "Success"));
+
+        CloudStackVolume request = new CloudStackVolume();
+        request.setVolumeInfo(volumeObject);
+        request.setCurrentSize(3758096384L);
+
+        strategy.resizeCloudStackVolume(request, 8589934592L);
+
+        ArgumentCaptor<ResizeVolumeCommand> commandCaptor = ArgumentCaptor.forClass(ResizeVolumeCommand.class);
+        verify(endPoint).sendMessage(commandCaptor.capture());
+        ResizeVolumeCommand command = commandCaptor.getValue();
+        assertEquals("volume-uuid", command.getPath());
+        assertEquals("none", command.getInstanceName());
+        assertEquals(3758096384L, command.getCurrentSize());
+        assertEquals(8589934592L, command.getNewSize());
+        verify(nasFeignClient, never()).updateFile(anyString(), anyString(), anyString(), any(FileInfo.class));
+    }
+
+    @Test
+    public void testResizeCloudStackVolume_UsesVolumeSizeWhenClonedFileSizeIsNotPositive() {
+        VolumeObject volumeObject = mock(VolumeObject.class);
+        VolumeVO volumeVO = mock(VolumeVO.class);
+        StoragePoolVO storagePool = mock(StoragePoolVO.class);
+        EndPoint endPoint = mock(EndPoint.class);
+
+        when(volumeObject.getId()).thenReturn(100L);
+        when(volumeObject.getUuid()).thenReturn("volume-object-uuid");
+        when(volumeDao.findById(100L)).thenReturn(volumeVO);
+        when(volumeVO.getPath()).thenReturn("volume-uuid");
+        when(volumeVO.getSize()).thenReturn(5368709120L);
+        when(volumeVO.getPoolId()).thenReturn(1L);
+        when(primaryDataStoreDao.findById(1L)).thenReturn(storagePool);
+        when(epSelector.select(volumeObject)).thenReturn(endPoint);
+        when(endPoint.sendMessage(any(ResizeVolumeCommand.class))).thenReturn(new Answer(null, true, "Success"));
+
+        CloudStackVolume request = new CloudStackVolume();
+        request.setVolumeInfo(volumeObject);
+        for (long clonedFileSize : new long[] {0L, -1L}) {
+            request.setCurrentSize(clonedFileSize);
+            strategy.resizeCloudStackVolume(request, 8589934592L);
+        }
+
+        ArgumentCaptor<ResizeVolumeCommand> commandCaptor = ArgumentCaptor.forClass(ResizeVolumeCommand.class);
+        verify(endPoint, times(2)).sendMessage(commandCaptor.capture());
+        for (ResizeVolumeCommand command : commandCaptor.getAllValues()) {
+            assertEquals("volume-uuid", command.getPath());
+            assertEquals("none", command.getInstanceName());
+            assertEquals(5368709120L, command.getCurrentSize());
+            assertEquals(8589934592L, command.getNewSize());
+        }
         verify(nasFeignClient, never()).updateFile(anyString(), anyString(), anyString(), any(FileInfo.class));
     }
 
@@ -2151,8 +2220,8 @@ public class UnifiedNASStrategyTest {
     @Test
     public void unsupportedAccessHooksReturnNothing() {
         assertNull(strategy.getAccessGroup(Map.of()));
-        assertNull(strategy.enableLogicalAccess(Map.of()));
-        assertNull(strategy.getLogicalAccess(Map.of()));
+        strategy.enableLogicalAccess(Map.of());
+        assertFalse(strategy.getLogicalAccess(Map.of()));
         strategy.disableLogicalAccess(Map.of());
     }
 

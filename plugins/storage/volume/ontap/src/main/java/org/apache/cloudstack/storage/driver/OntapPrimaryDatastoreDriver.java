@@ -503,18 +503,34 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
     }
 
     /**
-     * Persists SAN cache identity on {@code template_spool_ref} when a LUN was created.
-     * NFS returns the template uuid as the create path; {@code install_path} is filled later.
+     * Persists the template virtual size on {@code template_spool_ref}.
+     * iSCSI also stores the cache LUN uuid in {@code local_download_path}.
+     * NFS has no LUN; {@code install_path} is filled later by the KVM copy.
+     *
+     * <p>The size is written here, before that copy, because the copy answer reports the
+     * qcow2's allocated size. {@code TemplateObject} stores that answer only while
+     * {@code template_size} is still 0.</p>
      */
     private String recordTemplateCacheOnSpoolRef(StoragePoolVO storagePool, TemplateInfo templateInfo,
                                                  CloudStackVolume created, long sizeInBytes) {
+        if (storagePool == null || storagePool.getId() <= 0) {
+            throw new CloudRuntimeException("Cannot record template cache: storage pool is null or has no id");
+        }
+        if (templateInfo == null || templateInfo.getId() <= 0) {
+            throw new CloudRuntimeException("Cannot record template cache: template info is null or has no id");
+        }
+        VMTemplateStoragePoolVO templatePoolRef = findTemplatePoolRef(storagePool.getId(), templateInfo.getId());
+        if (sizeInBytes > 0) {
+            templatePoolRef.setTemplateSize(sizeInBytes);
+        }
         if (created == null || created.getLun() == null) {
+            if (sizeInBytes > 0) {
+                vmTemplatePoolDao.update(templatePoolRef.getId(), templatePoolRef);
+            }
             return templateInfo.getUuid();
         }
         Lun lun = created.getLun();
-        VMTemplateStoragePoolVO templatePoolRef = findTemplatePoolRef(storagePool.getId(), templateInfo.getId());
         templatePoolRef.setLocalDownloadPath(lun.getUuid());
-        templatePoolRef.setTemplateSize(sizeInBytes);
         vmTemplatePoolDao.update(templatePoolRef.getId(), templatePoolRef);
         return lun.getName();
     }
@@ -554,9 +570,16 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
                     templateId, volumeInfo.getId(), storagePool.getId());
 
             long requestedSize = getDataObjectSizeIncludingHypervisorSnapshotReserve(volumeInfo, storagePool);
-            if (requestedSize > templatePoolRef.getTemplateSize()) {
+            long templateSize = templatePoolRef.getTemplateSize();
+            if (requestedSize > templateSize) {
                 logger.info("cloneCloudStackVolumeFromTemplate: Growing clone of template [{}] from {} to {} bytes for volume [{}]",
-                        templateId, templatePoolRef.getTemplateSize(), requestedSize, volumeInfo.getId());
+                        templateId, templateSize, requestedSize, volumeInfo.getId());
+                if (templateSize > 0) {
+                    cloned.setCurrentSize(templateSize);
+                } else {
+                    logger.info("cloneCloudStackVolumeFromTemplate: Template [{}] size is {} for volume [{}]; leaving current size unset",
+                            templateId, templateSize, volumeInfo.getId());
+                }
                 resizeClonedVolumeOrCleanup(storageStrategy, cloned, requestedSize,
                         "cloneCloudStackVolumeFromTemplate template [" + templateId + "] volume [" + volumeInfo.getId() + "]");
             }
@@ -684,6 +707,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             if (snapshotSize > 0 && requestedSize > snapshotSize) {
                 logger.info("cloneCloudStackVolumeFromSnapshot: Growing clone of snapshot [{}] from {} to {} bytes for volume [{}]",
                         csSnapshotId, snapshotSize, requestedSize, volumeInfo.getId());
+                cloned.setCurrentSize(snapshotSize);
                 resizeClonedVolumeOrCleanup(storageStrategy, cloned, requestedSize,
                         "cloneCloudStackVolumeFromSnapshot snapshot [" + csSnapshotId + "] volume [" + volumeInfo.getId() + "]");
             }
@@ -707,7 +731,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
 
     /**
      * Grows a just-created ONTAP clone to the requested size. If resize fails, deletes the clone
-     * so the CloudStack create-failure path does not leave an orphaned LUN/file on the array.
+     * so the CloudStack create-failure path does not leave an orphaned LUN or file on the array.
      */
     private void resizeClonedVolumeOrCleanup(StorageStrategy storageStrategy, CloudStackVolume cloned,
                                              long requestedSize, String context) {
@@ -1141,7 +1165,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             copiedVolumeTO.setPath(copiedPath);
             copiedVolumeTO.setFormat(getImageFormat(destStoragePool));
         } catch (Exception e) {
-            errMsg = e.getMessage();
+            errMsg = e.getMessage() != null ? e.getMessage() : e.toString();
             if (storageStrategy != null && copiedVolume != null) {
                 try {
                     storageStrategy.deleteCloudStackVolume(copiedVolume);
@@ -1207,6 +1231,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
     }
 
     private boolean areCompatibleIscsiCopyPools(Map<String, String> srcDetails, Map<String, String> destDetails) {
+        // This check is narrower than the core migration rule because canCopy already requires two ONTAP iSCSI pools.
         if (srcDetails == null || destDetails == null
                 || !isIscsi(srcDetails) || !isIscsi(destDetails)
                 || !StringUtils.equals(srcDetails.get(OntapStorageConstants.STORAGE_IP),
@@ -1240,8 +1265,6 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             destVolumeVO.setFolder(copiedLun.getUuid());
             destVolumeVO.set_iScsiName(null);
             copiedPath = copiedLun.getName();
-        } else if (copiedVolume.getFile() != null && copiedVolume.getFile().getPath() != null) {
-            copiedPath = copiedVolume.getFile().getPath();
         }
         destVolumeVO.setPath(copiedPath);
         volumeDao.update(destVolumeVO.getId(), destVolumeVO);
@@ -1555,10 +1578,10 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
         ensureAccessGroupForHost(sanStrategy, host, storagePool, svmName, accessGroupName);
 
         // Create or retrieve existing LUN mapping.
-        String lunNumber = sanStrategy.ensureLunMapped(svmName, cloudStackVolumeName, accessGroupName);
+        sanStrategy.ensureLunMapped(svmName, cloudStackVolumeName, accessGroupName);
         String lunWwid = resolveVolumeLunWwid(sanStrategy, svmName, cloudStackVolumeName, volumeVO.getId());
-        logger.debug("grantAccessIscsi: LUN [{}] mapped to igroup [{}] as logical unit number [{}], WWID [{}]",
-                cloudStackVolumeName, accessGroupName, lunNumber, lunWwid);
+        logger.debug("grantAccessIscsi: LUN [{}] mapped to igroup [{}], WWID [{}]",
+                cloudStackVolumeName, accessGroupName, lunWwid);
 
         // Update volume path if changed (e.g. the WWID was not yet known for a pre-existing volume)
         String iscsiPath = buildIscsiPath(storagePool, lunWwid);
@@ -1573,7 +1596,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
      *
      * <p>Called by the framework from {@code copyTemplateToManagedTemplateVolume} just before it
      * issues the {@code CopyCommand}. That method reads {@code managedStoreTarget} from the pool
-     * details <em>before</em> this call, when the LUN number does not exist yet, so the stale
+     * details <em>before</em> this call, when the LUN WWID is not yet known, so the stale
      * value is corrected here. The datastore details are re-read when the command is built, so the
      * update lands in time.</p>
      */
@@ -1595,13 +1618,12 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
 
         boolean lunMapped = false;
         try {
-            String lunNumber = sanStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
+            sanStrategy.ensureLunMapped(svmName, lunName, accessGroupName);
             lunMapped = true;
             // The template cache LUN has no volume_details row to cache the WWID in, and this runs
             // once per template per pool, so it is fetched from the array each time.
             String lunWwid = fetchLunWwid(sanStrategy, svmName, lunName);
-            logger.debug("grantAccessTemplate: template cache LUN [{}] mapped as logical unit number [{}], WWID [{}]",
-                    lunName, lunNumber, lunWwid);
+            logger.debug("grantAccessTemplate: template cache LUN [{}] mapped, WWID [{}]", lunName, lunWwid);
             String iscsiPath = buildIscsiPath(storagePool, lunWwid);
 
             templatePoolRef.setInstallPath(iscsiPath);

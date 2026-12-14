@@ -751,6 +751,34 @@ class OntapRestClient:
         return [r for r in data.get("records", [])
                 if r.get("name", "").startswith(prefix)]
 
+    def list_luns_with_clone(self, svm_name, vol_name):
+        """Return LUN records in the FlexVol, including ``clone`` when supported.
+
+        Some ONTAP builds reject ``clone`` in the ``fields`` query parameter on
+        ``/storage/luns``; fall back to ``list_luns_in_volume`` in that case.
+        """
+        prefix = "/vol/%s/" % vol_name
+        try:
+            data = self._get("/storage/luns",
+                             params={"svm.name": svm_name,
+                                     "fields": "name,uuid,clone,space.size"})
+            return [r for r in data.get("records", [])
+                    if r.get("name", "").startswith(prefix)]
+        except Exception:
+            return self.list_luns_in_volume(svm_name, vol_name)
+
+    def delete_snapshot(self, vol_name, snap_name):
+        """Delete one FlexVol snapshot by name.  Returns False if not found."""
+        vol = self.get_volume(vol_name)
+        if not vol:
+            return False
+        for snap in self.list_snapshots(vol_name):
+            if snap.get("name") == snap_name:
+                self._delete("/storage/volumes/%s/snapshots/%s"
+                             % (vol["uuid"], snap["uuid"]))
+                return True
+        return False
+
     def list_lun_maps_for_volume(self, svm_name, vol_name):
         """Return all LUN-map records for LUNs residing in the given FlexVol."""
         prefix = "/vol/%s/" % vol_name
