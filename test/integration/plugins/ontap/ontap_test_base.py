@@ -2873,32 +2873,7 @@ class OntapTestBase(cloudstackTestCase):
         return int(rows[0][0])
 
     def _delete_pool(self, pool_id, forced=False):
-        """Issue deleteStoragePool for the given pool id.
-
-        CloudStack requires a primary storage pool to be in Maintenance state
-        before it can be deleted. Some suites call this helper directly for
-        cleanup and expect it to "do the right thing" (enter Maintenance and
-        then delete), rather than failing with error 431.
-        """
-        # Best-effort: enter Maintenance first (required for deleteStoragePool).
-        try:
-            pools = list_storage_pools(self.apiClient, id=pool_id) or []
-            state = pools[0].state if pools else None
-            if state != "Maintenance":
-                mc = enableStorageMaintenance.enableStorageMaintenanceCmd()
-                mc.id = pool_id
-                self.apiClient.enableStorageMaintenance(mc)
-                deadline = time.time() + 120
-                while time.time() < deadline:
-                    pools = list_storage_pools(self.apiClient, id=pool_id) or []
-                    if pools and pools[0].state == "Maintenance":
-                        break
-                    time.sleep(5)
-        except Exception:
-            # If maintenance cannot be entered (already deleting, missing pool,
-            # etc.), deletion attempt below will surface the real failure.
-            pass
-
+        """Issue deleteStoragePool for the given pool id."""
         cmd = deleteStoragePoolAPI.deleteStoragePoolCmd()
         cmd.id = pool_id
         if forced:

@@ -116,7 +116,6 @@ from marvin.cloudstackAPI import (
     createNetwork as createNetworkAPI,
     createStoragePool as createStoragePoolAPI,
     deleteNetwork as deleteNetworkAPI,
-    deleteStoragePool as deleteStoragePoolAPI,
     deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyVirtualMachine as destroyVirtualMachineAPI,
