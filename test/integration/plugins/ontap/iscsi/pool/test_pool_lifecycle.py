@@ -112,6 +112,10 @@ class TestData:
 
     ONTAP_MIN_VOLUME_SIZE = 1677721600
 
+    # Smallest pool that can host a VM ROOT disk: template cache LUN (8 GiB)
+    # + ROOT LUN (8 GiB) + data volume, rounded up.
+    VM_POOL_MIN_SIZE = 20 * 1024 ** 3
+
     # Maximum FlexVol size on AFF/FAS, raised from 100 TB in ONTAP 9.12.1P2.
     # ONTAP writes this as "300 TB" but means binary, hence 1024**4.  The
     # value has to be hardcoded: no REST field reports the platform ceiling.
@@ -202,6 +206,13 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         capacitybytes = pool_cfg.get("capacitybytes", None)
         if capacitybytes is not None:
             capacitybytes = int(capacitybytes)
+        # test_16 deploys a VM whose ROOT disk is pinned to this pool by the
+        # tagged offering, so the pool must hold the 8 GiB template cache LUN
+        # and the 8 GiB ROOT LUN plus the data volume.  The ONTAP-minimum
+        # default (or a small configured value) is too small and the deploy
+        # fails at once with "No suitable pools found".
+        if capacitybytes is None or capacitybytes < TestData.VM_POOL_MIN_SIZE:
+            capacitybytes = TestData.VM_POOL_MIN_SIZE
 
         cls.testdata = TestData(
             storage_ip, svm_name, username, password,
