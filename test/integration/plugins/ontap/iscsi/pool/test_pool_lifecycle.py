@@ -19,38 +19,51 @@
 Sequential workflow integration tests for NetApp ONTAP iSCSI primary storage
 pool lifecycle.
 
-Tests are numbered test_01 ... test_21 and must run in that order.  test_01
-and test_02 are isolated create rejections.  test_04 reuses the FlexVol created
-by test_03.  test_20 and test_21 are isolated delete cases.
+Tests are numbered test_01 ... test_33 and must run in that order.  test_01
+and test_02, plus test_03 through test_08 (negative input rejections), are
+isolated create rejections.  test_10 reuses the FlexVol created by test_09.
+test_32 and test_33 are isolated delete cases.
 
 Workflow:
   01  Reject create when no online assigned aggregate has enough free space
   02  Reject create when capacitybytes has invalid values
-  03  Create primary storage pool
-  04  Reject create when a FlexVol of that name already exists on ONTAP
-  05  Increase storage pool capacity to the maximum supported size
-  06  Reject a grow beyond the maximum supported size
-  07  Safely shrink storage pool capacity
-  08  Disable storage pool
-  09  Grow and shrink the pool while it is disabled
-  10  Enable storage pool
-  11  Enter maintenance mode
-  12  Grow and shrink the pool while it is in maintenance mode
-  13  Cancel maintenance mode
-  14  Enter maintenance mode and delete the storage pool
-  15  Create a new pool and allocate a CloudStack data volume (LUN created)
-  16  Deploy a VM and attach the ONTAP volume (LUN) to it
-  17  Reject shrink below the ONTAP used capacity of the attached LUN
-  18  Grow and shrink the pool while the VM holds the volume (LUN)
-  19  Detach/destroy the VM, delete the volume (LUN removed), enter
+  03  Reject create when managed=false
+  04  Reject create on a non-KVM cluster
+  05  Reject create when a required URL detail key is missing or an unknown key is supplied
+  06  Reject create when each required URL detail key is empty/whitespace
+  07  Reject create with an invalid protocol value
+  08  Reject create with invalid capacityIops (0 and negative values)
+  09  Create primary storage pool
+  10  Reject create when a FlexVol of that name already exists on ONTAP
+  11  Increase storage pool capacity to the maximum supported size
+  12  Reject a grow beyond the maximum supported size
+  13  Safely shrink storage pool capacity
+  14  Disable storage pool
+  15  Grow and shrink the pool while it is disabled
+  16  Enable storage pool
+  17  Enter maintenance mode
+  18  Grow and shrink the pool while it is in maintenance mode
+  19  Cancel maintenance mode
+  20  Deleted igroup is recreated on VM start
+  21  Empty igroup on VM start is not auto-filled
+  22  Wrong IQN in igroup on VM start is not auto-replaced
+  23  Stale extra initiator in igroup is left alone on start/attach/detach
+  24  Host IQN removed from igroup while VM running; detach skips unmap
+  25  Out-of-band igroup and LUN-map delete, then detach/destroy
+  26  Enter maintenance mode and delete the storage pool
+  27  Create a new pool and allocate a CloudStack data volume (LUN created)
+  28  Deploy a VM and attach the ONTAP volume (LUN) to it
+  29  Reject shrink below the ONTAP used capacity of the attached LUN
+  30  Grow and shrink the pool while the VM holds the volume (LUN)
+  31  Detach/destroy the VM, delete the volume (LUN removed), enter
       maintenance, force-delete pool
-  20  Delete an empty pool whose FlexVol was deleted directly on ONTAP
-  21  Delete an empty pool whose igroups were deleted on ONTAP
+  32  Delete an empty pool whose FlexVol was deleted directly on ONTAP
+  33  Delete an empty pool whose igroups were deleted on ONTAP
 
 Prerequisites:
   - CloudStack management server with the NetApp ONTAP plugin deployed
   - KVM cluster where every host has iSCSI configured (storageUrl starts with iqn.)
-  - At least one ready user KVM template in the zone (test_16 skips without one)
+  - At least one ready user KVM template in the zone (test_28 skips without one)
   - ONTAP SVM with iSCSI service enabled and at least one iSCSI data LIF
   - ontap.cfg populated with real values
 
@@ -59,8 +72,8 @@ Running:
       --marvin-config=test/integration/plugins/ontap/ontap.cfg \\
       test/integration/plugins/ontap/iscsi/pool/test_pool_lifecycle.py -v
 
-Note: Tests 03-19 share class-level state (sequential).  test_04 reuses the
-FlexVol created by test_03.  Running a single test with -m "test_NN" will
+Note: Tests 09-31 share class-level state (sequential).  test_10 reuses the
+FlexVol created by test_09.  Running a single test with -m "test_NN" will
 invoke setUpClass but the guard assertion will fail immediately if earlier
 steps have not yet run.  Always run the full suite.
 """
@@ -78,6 +91,11 @@ from marvin.cloudstackAPI import (
     createStoragePool as createStoragePoolAPI,
     deleteVolume as deleteVolumeAPI,
     deployVirtualMachine as deployVirtualMachineAPI,
+    destroyVirtualMachine as destroyVirtualMachineAPI,
+    detachVolume as detachVolumeAPI,
+    listVirtualMachines as listVirtualMachinesAPI,
+    startVirtualMachine as startVirtualMachineAPI,
+    stopVirtualMachine as stopVirtualMachineAPI,
     updateStoragePool as updateStoragePoolAPI,
 )
 from marvin.cloudstackException import CloudstackAPIException
@@ -85,8 +103,10 @@ from marvin.lib.base import StoragePool
 from marvin.lib.common import list_storage_pools
 
 from ontap_test_base import (
-    OntapRestClient, OntapTestBase, _wait_for_vm_state, get_datacenter_config,
-    log_progress, run_invalid_capacitybytes_rejections,
+    OntapRestClient, OntapTestBase, REQUIRED_ONTAP_DETAIL_KEYS,
+    _wait_for_vm_state, assert_pool_input_rejected, delete_non_kvm_cluster,
+    get_datacenter_config, get_or_create_non_kvm_cluster, log_progress,
+    run_invalid_capacitybytes_rejections,
 )
 
 logger = logging.getLogger("TestOntapISCSIPoolLifecycle")
@@ -206,7 +226,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         capacitybytes = pool_cfg.get("capacitybytes", None)
         if capacitybytes is not None:
             capacitybytes = int(capacitybytes)
-        # test_16 deploys a VM whose ROOT disk is pinned to this pool by the
+        # test_28 deploys a VM whose ROOT disk is pinned to this pool by the
         # tagged offering, so the pool must hold the 8 GiB template cache LUN
         # and the 8 GiB ROOT LUN plus the data volume.  The ONTAP-minimum
         # default (or a small configured value) is too small and the deploy
@@ -555,11 +575,168 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
 
     # ------------------------------------------------------------------
-    # Step 03 - create primary storage pool
+    # Steps 03-08 - reject invalid pool inputs
+    # ------------------------------------------------------------------
+
+    def _cleanup_rejected_pool(self, pool, pool_name):
+        self._cleanup_throwaway_pool(pool, flexvol_name=pool_name)
+
+    def _base_pool_details(self):
+        return dict(self.testdata[TestData.primaryStorage]["details"])
+
+    def _create_pool_with_overrides(self, pool_name, capacitybytes=None,
+                                    capacityiops=None, managed=True,
+                                    cluster_id=None, pod_id=None,
+                                    hypervisor="KVM", details=None):
+        """Build createStoragePool with custom overrides for negative tests."""
+        ps = self.testdata[TestData.primaryStorage]
+        storage_ip = self.testdata[TestData.ontap][TestData.DETAIL_STORAGE_IP]
+        cmd = createStoragePoolAPI.createStoragePoolCmd()
+        cmd.name = pool_name
+        cmd.url = "iscsi://%s/ontap" % storage_ip
+        cmd.zoneid = self.zone.id
+        cmd.clusterid = cluster_id if cluster_id is not None else self.cluster.id
+        cmd.podid = pod_id if pod_id is not None else self.cluster.podid
+        cmd.scope = ps[TestData.scope]
+        cmd.provider = ps[TestData.provider]
+        cmd.tags = ps[TestData.tags]
+        cmd.capacitybytes = (
+            capacitybytes if capacitybytes is not None else ps["capacitybytes"]
+        )
+        if capacityiops is not None:
+            cmd.capacityiops = capacityiops
+        cmd.hypervisor = hypervisor
+        cmd.managed = managed
+        pool_details = ps["details"] if details is None else details
+        for count, (key, value) in enumerate(pool_details.items(), start=1):
+            setattr(cmd, "details[{}].{}".format(count, key), value)
+        response = self.apiClient.createStoragePool(cmd)
+        return StoragePool(response.__dict__)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_03_reject_managed_false(self):
+        """Reject pool creation when managed=false."""
+        assert_pool_input_rejected(
+            self,
+            "managed false",
+            lambda name: self._create_pool_with_overrides(
+                pool_name=name, managed=False
+            ),
+            self._cleanup_rejected_pool,
+            (("ONTAP primary storage must be managed",),),
+            logger,
+        )
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_04_reject_non_kvm_cluster(self):
+        """Reject pool creation on a non-KVM cluster."""
+        cluster, created = get_or_create_non_kvm_cluster(self, logger)
+        try:
+            assert_pool_input_rejected(
+                self,
+                "non-kvm cluster",
+                lambda name: self._create_pool_with_overrides(
+                    pool_name=name,
+                    cluster_id=cluster.id,
+                    pod_id=cluster.podid,
+                    hypervisor=getattr(cluster, "hypervisortype", "XenServer"),
+                ),
+                self._cleanup_rejected_pool,
+                (("supported only for KVM hypervisor",),),
+                logger,
+            )
+        finally:
+            if created:
+                delete_non_kvm_cluster(self, cluster, logger)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_05_reject_invalid_url_detail_keys(self):
+        """Reject pool creation when a required URL detail key is omitted or an unknown key is supplied."""
+        for key in REQUIRED_ONTAP_DETAIL_KEYS:
+            details = self._base_pool_details()
+            del details[key]
+            assert_pool_input_rejected(
+                self,
+                "missing %s" % key,
+                lambda name, d=details: self._create_pool_with_overrides(
+                    pool_name=name, details=d
+                ),
+                self._cleanup_rejected_pool,
+                (("missing detail", key),),
+                logger,
+            )
+
+        details = self._base_pool_details()
+        details["extra_key"] = "bar"
+        assert_pool_input_rejected(
+            self,
+            "unknown key",
+            lambda name: self._create_pool_with_overrides(
+                pool_name=name, details=details
+            ),
+            self._cleanup_rejected_pool,
+            (("Unexpected ONTAP detail key in URL: extra_key",),),
+            logger,
+        )
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_06_reject_empty_url_detail_keys(self):
+        """Reject pool creation when required URL detail keys are empty/whitespace."""
+        for key in REQUIRED_ONTAP_DETAIL_KEYS:
+            for label, val in (("whitespace", "   "), ("empty", "")):
+                details = self._base_pool_details()
+                details[key] = val
+                assert_pool_input_rejected(
+                    self,
+                    "%s %s" % (label, key),
+                    lambda name, d=details: self._create_pool_with_overrides(
+                        pool_name=name, details=d
+                    ),
+                    self._cleanup_rejected_pool,
+                    (("empty detail", key), ("missing detail", key)),
+                    logger,
+                )
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_07_reject_invalid_protocol(self):
+        """Reject pool creation when protocol=INVALID, leaving no FlexVol."""
+        details = self._base_pool_details()
+        details["protocol"] = "INVALID"
+        assert_pool_input_rejected(
+            self,
+            "bad proto",
+            lambda name: self._create_pool_with_overrides(
+                pool_name=name, details=details
+            ),
+            self._cleanup_rejected_pool,
+            None,
+            logger,
+        )
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_08_reject_invalid_capacityiops(self):
+        """Reject pool creation with invalid capacityIops (0 and negative values)."""
+        for label, value in (("zero capacityiops", 0), ("negative capacityiops", -1)):
+            assert_pool_input_rejected(
+                self,
+                label,
+                lambda name, iops=value: self._create_pool_with_overrides(
+                    pool_name=name, capacityiops=iops
+                ),
+                self._cleanup_rejected_pool,
+                (
+                    ("IOPS capacity must be greater than 0",),
+                    ("invalid value", "capacityiops"),
+                ),
+                logger,
+            )
+
+    # ------------------------------------------------------------------
+    # Step 09 - create primary storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_03_create_primary_storage_pool(self):
+    def test_09_create_primary_storage_pool(self):
         """
         Create an iSCSI primary storage pool and verify:
           - CloudStack state is Up, type is OntapiSCSI
@@ -599,27 +776,27 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 04 - reject create when flexvol name exists
+    # Step 10 - reject create when flexvol name exists
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_04_reject_create_when_flexvol_name_exists(self):
+    def test_10_reject_create_when_flexvol_name_exists(self):
         """
-        The pool from test_03 already has a FlexVol of that name on ONTAP.
+        The pool from test_09 already has a FlexVol of that name on ONTAP.
         A second createStoragePool with the same name must be rejected, and
         the existing pool and FlexVol must be left untouched.
 
         Verifies:
           - createStoragePool raises CloudstackAPIException
-          - CloudStack still lists only the pool from test_03
+          - CloudStack still lists only the pool from test_09
           - the existing ONTAP FlexVol is still online
         """
         pool = self.__class__.pool
-        self.assertIsNotNone(pool, "Pool absent - test_03 must pass first")
+        self.assertIsNotNone(pool, "Pool absent - test_09 must pass first")
         pool_name = pool.name
         self.assertIsNotNone(
             self.ontap.get_volume(pool_name),
-            "ONTAP FlexVol '%s' from test_03 is missing" % pool_name,
+            "ONTAP FlexVol '%s' from test_09 is missing" % pool_name,
         )
         log_progress(
             logger, "info",
@@ -651,14 +828,14 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             self._warn_if_duplicate_pool(duplicate, pool)
 
     # ------------------------------------------------------------------
-    # Step 05 - grow storage pool
+    # Step 11 - grow storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_05_grow_storage_pool(self):
+    def test_11_grow_storage_pool(self):
         """Grow the original pool to 300 TiB and verify CloudStack and ONTAP converge."""
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_03 must pass first"
+            self.__class__.pool, "Pool absent - test_09 must pass first"
         )
         pool = self.__class__.pool
         listed = list_storage_pools(self.apiClient, id=pool.id)
@@ -697,14 +874,14 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 06 - reject grow above max size
+    # Step 12 - reject grow above max size
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_06_reject_grow_above_max_size(self):
+    def test_12_reject_grow_above_max_size(self):
         """
         Request a capacity above the 300 TiB ONTAP FlexVol maximum and verify
-        it is refused, leaving the pool at the size test_05 grew it to.
+        it is refused, leaving the pool at the size test_11 grew it to.
         ONTAP reports this as an autosize-maximum violation rather than an
         oversized-volume error.
         Verifies:
@@ -716,7 +893,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - ONTAP: per-host igroups are untouched
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_05 must pass first"
+            self.__class__.pool, "Pool absent - test_11 must pass first"
         )
         pool = self.__class__.pool
 
@@ -734,7 +911,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         self.assertEqual(
             int(ontap_vol.get("space", {}).get("size", 0) or 0),
             TestData.ONTAP_MAX_VOLUME_SIZE,
-            "FlexVol should sit at the 300 TiB maximum - test_05 must pass first"
+            "FlexVol should sit at the 300 TiB maximum - test_11 must pass first"
         )
 
         # Overshoot by only 1 GiB: at 0.0003% of the limit this probes the
@@ -775,18 +952,18 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 07 - shrink storage pool
+    # Step 13 - shrink storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_07_shrink_storage_pool(self):
+    def test_13_shrink_storage_pool(self):
         """Shrink the original pool back to its initial safe capacity."""
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_05 must pass first"
+            self.__class__.pool, "Pool absent - test_11 must pass first"
         )
         target_size = self.__class__.resize_original_size
         self.assertIsNotNone(
-            target_size, "Original size absent - test_05 must pass first"
+            target_size, "Original size absent - test_11 must pass first"
         )
         pool = self.__class__.pool
 
@@ -808,17 +985,17 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 08 - disable storage pool
+    # Step 14 - disable storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_08_disable_storage_pool(self):
+    def test_14_disable_storage_pool(self):
         """
         Disable the pool and verify:
           - CloudStack reports Disabled
           - ONTAP: FlexVol is still online (disable is a CS-only state change)
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_09 must pass first")
 
         cmd = updateStoragePoolAPI.updateStoragePoolCmd()
         cmd.id = self.__class__.pool.id
@@ -839,11 +1016,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 09 - grow and shrink storage pool while disabled
+    # Step 15 - grow and shrink storage pool while disabled
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_09_grow_and_shrink_storage_pool_while_disabled(self):
+    def test_15_grow_and_shrink_storage_pool_while_disabled(self):
         """
         Grow and shrink the disabled pool and verify:
           - Both capacity updates are accepted
@@ -852,14 +1029,14 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - The FlexVol remains online and per-host igroups are unchanged
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_03 must pass first"
+            self.__class__.pool, "Pool absent - test_09 must pass first"
         )
         pool = self.__class__.pool
         listed = list_storage_pools(self.apiClient, id=pool.id)
         self.assertTrue(listed, "Pool missing before disabled resize")
         self.assertEqual(
             listed[0].state, "Disabled",
-            "Pool must be Disabled - test_08 must pass first, got '%s'"
+            "Pool must be Disabled - test_14 must pass first, got '%s'"
             % listed[0].state,
         )
         ontap_vol = self.ontap.get_volume(pool.name)
@@ -900,17 +1077,17 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 10 - enable storage pool
+    # Step 16 - enable storage pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_10_enable_storage_pool(self):
+    def test_16_enable_storage_pool(self):
         """
         Re-enable the pool and verify:
           - CloudStack reports Up
           - ONTAP: FlexVol is still online (enable is a CS-only state change)
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_09 must pass first")
 
         cmd = updateStoragePoolAPI.updateStoragePoolCmd()
         cmd.id = self.__class__.pool.id
@@ -931,17 +1108,17 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 11 - enter maintenance mode
+    # Step 17 - enter maintenance mode
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_11_enter_maintenance_mode(self):
+    def test_17_enter_maintenance_mode(self):
         """
         Put the pool into maintenance mode and verify:
           - CloudStack reports Maintenance
           - ONTAP: FlexVol is still online (maintenance is a CS-only state change)
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_09 must pass first")
 
         result = self._enter_maintenance(self.__class__.pool.id)
         self.assertEqual(result.state, "Maintenance")
@@ -957,11 +1134,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 12 - grow and shrink storage pool in maintenance
+    # Step 18 - grow and shrink storage pool in maintenance
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_12_grow_and_shrink_storage_pool_in_maintenance(self):
+    def test_18_grow_and_shrink_storage_pool_in_maintenance(self):
         """
         Grow and shrink the pool while it is in maintenance mode and verify:
           - Both capacity updates are accepted
@@ -970,7 +1147,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - The FlexVol remains online and per-host igroups are unchanged
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_03 must pass first"
+            self.__class__.pool, "Pool absent - test_09 must pass first"
         )
         pool = self.__class__.pool
 
@@ -978,7 +1155,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         self.assertTrue(listed, "Pool missing before maintenance resize")
         self.assertEqual(
             listed[0].state, "Maintenance",
-            "Pool must be in Maintenance - test_11 must pass first, got '%s'"
+            "Pool must be in Maintenance - test_17 must pass first, got '%s'"
             % listed[0].state,
         )
 
@@ -1020,17 +1197,17 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 13 - cancel maintenance mode
+    # Step 19 - cancel maintenance mode
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_13_cancel_maintenance_mode(self):
+    def test_19_cancel_maintenance_mode(self):
         """
         Cancel maintenance and verify:
           - CloudStack reports Up
           - ONTAP: FlexVol is still online
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_09 must pass first")
 
         result = self._exit_maintenance(self.__class__.pool.id)
         self.assertEqual(result.state, "Up")
@@ -1044,18 +1221,186 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         )
 
 
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_20_igroup_deleted_vm_start_recreates(self):
+        """Delete host igroup while VM stopped; start VM recreates it."""
+        host, iqn = self._igroup_preflight()
+        state = self._igroup_new_state("Igroup29", host, iqn)
+        try:
+            self._igroup_deploy_vm(state)
+            self._igroup_attach_volume(state)
+            maps_running = self._igroup_lun_map_names(state)
+            self.assertTrue(
+                maps_running,
+                "precondition: data LUN should be mapped while VM runs",
+            )
+            self._igroup_stop_vm(state)
+            self.ontap.delete_igroup(self.svm_name, state["igroup"])
+            self.assertIsNone(
+                self.ontap.get_igroup(self.svm_name, state["igroup"]),
+                "igroup should be absent before VM start",
+            )
+            self._igroup_start_vm(state)
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), {iqn},
+                "igroup should be recreated with host IQN",
+            )
+            self.assertEqual(
+                self._igroup_lun_map_names(state), maps_running,
+                "LUN maps should be restored on recreated igroup",
+            )
+            self._assert_vm_running_with_volume(
+                state["vm"].id, state["vol"].id, "igroup-deleted"
+            )
+        finally:
+            self._igroup_cleanup(state)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_21_empty_igroup_vm_start_no_auto_add(self):
+        """Empty igroup on VM start is not auto-filled; it is left for manual repair."""
+        host, iqn = self._igroup_preflight()
+        state = self._igroup_new_state("Igroup30", host, iqn)
+        try:
+            self._igroup_deploy_vm(state)
+            self._igroup_attach_volume(state)
+            self._igroup_stop_vm(state)
+            self._igroup_set_igroup_initiators(state, [])
+            try:
+                self._igroup_start_vm(state)
+            except Exception:
+                pass
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), set(),
+                "empty igroup must be left for manual intervention, not auto-filled",
+            )
+        finally:
+            self._igroup_cleanup(state)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_22_wrong_iqn_vm_start_no_auto_replace(self):
+        """Wrong IQN on VM start fails and is not auto-replaced; it is left for manual repair."""
+        host, iqn = self._igroup_preflight()
+        state = self._igroup_new_state("Igroup31", host, iqn)
+        try:
+            self._igroup_deploy_vm(state)
+            self._igroup_attach_volume(state)
+            self._igroup_stop_vm(state)
+            self._igroup_set_igroup_initiators(state, [self.IGROUP_WRONG_IQN])
+            with self.assertRaises(Exception):
+                self._igroup_start_vm(state)
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), {self.IGROUP_WRONG_IQN},
+                "wrong initiator must be left for manual intervention, not replaced",
+            )
+        finally:
+            self._igroup_cleanup(state)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_23_extra_initiator_left_alone(self):
+        """Stale extra initiator alongside host IQN is left alone."""
+        host, iqn = self._igroup_preflight()
+        state = self._igroup_new_state("Igroup32", host, iqn)
+        both = {iqn, self.IGROUP_STALE_IQN}
+        try:
+            self._igroup_deploy_vm(state)
+            self._igroup_stop_vm(state)
+            self._igroup_set_igroup_initiators(state, both)
+            self._igroup_start_vm(state)
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), both,
+                "VM start must not alter initiator set",
+            )
+            self._igroup_attach_volume(state)
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), both,
+                "attach must leave stale initiator alone",
+            )
+            self._igroup_stop_vm(state)
+            self._igroup_detach_volume(state)
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), both,
+                "stop/detach must leave stale initiator alone",
+            )
+        finally:
+            self._igroup_cleanup(state)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_24_host_iqn_removed_while_running_detach(self):
+        """Removing host IQN while VM running skips unmap cleanly."""
+        host, iqn = self._igroup_preflight()
+        state = self._igroup_new_state("Igroup33", host, iqn)
+        try:
+            self._igroup_deploy_vm(state)
+            self._igroup_attach_volume(state)
+            maps_before = self._igroup_lun_map_names(state)
+            self._igroup_set_igroup_initiators(state, [])
+            self._igroup_stop_vm(state)
+            self._igroup_detach_volume(state)
+            self.assertEqual(
+                self._igroup_lun_map_names(state), maps_before,
+                "unmap should be skipped so LUN maps remain in place",
+            )
+            self.assertEqual(
+                self._igroup_igroup_initiators(state), set(),
+                "stop/detach must not re-add or alter initiators",
+            )
+        finally:
+            self._igroup_cleanup(state)
+
+    @attr(tags=["iscsi_workflow"], required_hardware=True)
+    def test_25_out_of_band_delete_then_detach_destroy(self):
+        """Out-of-band igroup and LUN-map delete, then detach and destroy."""
+        host, iqn = self._igroup_preflight()
+        state = self._igroup_new_state("Igroup34", host, iqn)
+        try:
+            self._igroup_deploy_vm(state)
+            luns_before = set(self._igroup_flexvol_lun_names(state))
+            self._igroup_attach_volume(state)
+            data_luns = set(self._igroup_flexvol_lun_names(state)) - luns_before
+            self.assertEqual(
+                len(data_luns), 1,
+                "expected 1 new LUN for data volume, got %s" % sorted(data_luns),
+            )
+            for lun_map in self._igroup_lun_maps(state):
+                self.ontap.delete_lun_map(lun_map)
+            self.ontap.delete_igroup(self.svm_name, state["igroup"])
+            self.assertIsNone(
+                self.ontap.get_igroup(self.svm_name, state["igroup"]),
+                "igroup should be gone after out-of-band delete",
+            )
+            self._igroup_stop_vm(state)
+            self._igroup_detach_volume(state)
+            self._igroup_destroy_vm(state["vm"])
+            self._assert_igroup_vm_gone(state["vm"].id)
+            state["vm"] = None
+
+            cmd = deleteVolumeAPI.deleteVolumeCmd()
+            cmd.id = state["vol"].id
+            self.apiClient.deleteVolume(cmd)
+            state["vol"] = None
+
+            remaining = set(self._igroup_flexvol_lun_names(state))
+            self.assertFalse(
+                data_luns & remaining,
+                "data volume LUN orphaned on ONTAP: %s"
+                % sorted(data_luns & remaining),
+            )
+        finally:
+            self._igroup_cleanup(state)
+
+
     # ------------------------------------------------------------------
-    # Step 14 - enter maintenance and delete pool
+    # Step 26 - enter maintenance and delete pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_14_enter_maintenance_and_delete_pool(self):
+    def test_26_enter_maintenance_and_delete_pool(self):
         """
         Enter maintenance mode then delete the pool.
         Verifies the pool is removed from CloudStack and the backing ONTAP
         FlexVol is deleted.
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_03 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_09 must pass first")
         pool = self.__class__.pool
         pool_name = pool.name
 
@@ -1085,11 +1430,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 15 - create volume on pool
+    # Step 27 - create volume on pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_15_create_volume_on_pool(self):
+    def test_27_create_volume_on_pool(self):
         """
         Create a new iSCSI pool and allocate a CloudStack data volume.
         For iSCSI, createAsync creates a LUN inside the pool's ONTAP FlexVol.
@@ -1103,7 +1448,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         self.__class__.pool = pool
         log_progress(
             logger, "info",
-            "test_15: created storage pool name='%s' id=%s state=%s type=%s",
+            "test_27: created storage pool name='%s' id=%s state=%s type=%s",
             pool.name, pool.id, pool.state, pool.type,
         )
 
@@ -1121,7 +1466,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         self.assertIsNotNone(vol, "createVolume returned None")
         log_progress(
             logger, "info",
-            "test_15: created CloudStack volume name='%s' id=%s state=%s "
+            "test_27: created CloudStack volume name='%s' id=%s state=%s "
             "on pool='%s' (id=%s) account='%s' domain='%s' — "
             "switch to this account in the UI to see the volume",
             getattr(vol, "name", "?"), getattr(vol, "id", "?"),
@@ -1152,13 +1497,13 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 16 - create vm and attach volume
+    # Step 28 - create vm and attach volume
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_16_create_vm_and_attach_volume(self):
+    def test_28_create_vm_and_attach_volume(self):
         """
-        Deploy a VM and attach the ONTAP data volume from test_15 to it.
+        Deploy a VM and attach the ONTAP data volume from test_27 to it.
         Verifies:
           - VM reaches 'Running'
           - attachVolume sets the volume's virtualmachineid (on ONTAP managed
@@ -1169,10 +1514,10 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - ONTAP: per-host igroups survive the attach
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_15 must pass first"
+            self.__class__.pool, "Pool absent - test_27 must pass first"
         )
         self.assertIsNotNone(
-            self.__class__.volume, "Volume absent - test_15 must pass first"
+            self.__class__.volume, "Volume absent - test_27 must pass first"
         )
         if self.__class__.template_id is None:
             self.skipTest(
@@ -1282,26 +1627,26 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 17 - reject shrink below used capacity
+    # Step 29 - reject shrink below used capacity
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_17_reject_shrink_below_used_capacity(self):
+    def test_29_reject_shrink_below_used_capacity(self):
         """
         Attempt to shrink the pool below ONTAP used space and verify the
         request is rejected while the volume and ONTAP LUNs remain unchanged.
 
-        Runs after test_16, so the LUN is mapped to a running VM.  The LUN is
+        Runs after test_28, so the LUN is mapped to a running VM.  The LUN is
         thin-provisioned, though, and in practice leaves used space under the
         20 MiB FlexVol floor, so incompressible data is written through the
         ONTAP files API to get above it and removed before this test returns.
         The fill is skipped whenever used space is already high enough.
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_16 must pass first"
+            self.__class__.pool, "Pool absent - test_28 must pass first"
         )
         self.assertIsNotNone(
-            self.__class__.volume, "Volume absent - test_16 must pass first"
+            self.__class__.volume, "Volume absent - test_28 must pass first"
         )
         pool = self.__class__.pool
         self.assertIsNotNone(
@@ -1377,14 +1722,14 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 18 - grow and shrink pool with vm attached
+    # Step 30 - grow and shrink pool with vm attached
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_18_grow_and_shrink_pool_with_vm_attached(self):
+    def test_30_grow_and_shrink_pool_with_vm_attached(self):
         """
         Grow the pool and shrink it straight back while the volume is
-        attached to the running VM from test_16, so resize is exercised
+        attached to the running VM from test_28, so resize is exercised
         against a pool that is genuinely in use rather than an idle one.
         Verifies:
           - grow: CloudStack and ONTAP both reach the requested size
@@ -1394,14 +1739,14 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - ONTAP: the LUN backing the volume is still present
         """
         self.assertIsNotNone(
-            self.__class__.pool, "Pool absent - test_15 must pass first"
+            self.__class__.pool, "Pool absent - test_27 must pass first"
         )
         self.assertIsNotNone(
-            self.__class__.volume, "Volume absent - test_15 must pass first"
+            self.__class__.volume, "Volume absent - test_27 must pass first"
         )
         if self.__class__.vm is None:
             self.skipTest(
-                "No VM was deployed (test_16 skipped) - nothing to resize "
+                "No VM was deployed (test_28 skipped) - nothing to resize "
                 "a pool underneath"
             )
 
@@ -1488,13 +1833,13 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
 
 
     # ------------------------------------------------------------------
-    # Step 19 - delete volume and pool
+    # Step 31 - delete volume and pool
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_19_delete_volume_and_pool(self):
+    def test_31_delete_volume_and_pool(self):
         """
-        Detach the volume and destroy the VM from test_16, then delete the
+        Detach the volume and destroy the VM from test_28, then delete the
         volume, enter maintenance, and force-delete the pool.
         Verifies:
           - deleteVolume removes the LUN from ONTAP
@@ -1503,11 +1848,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
           - ONTAP: FlexVol deleted
           - ONTAP: the host igroup is removed once its last LUN is unmapped
         """
-        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_15 must pass first")
-        self.assertIsNotNone(self.__class__.volume, "Volume absent - test_15 must pass first")
+        self.assertIsNotNone(self.__class__.pool, "Pool absent - test_27 must pass first")
+        self.assertIsNotNone(self.__class__.volume, "Volume absent - test_27 must pass first")
 
-        # A volume still attached to a VM cannot be deleted, so unwind test_16
-        # first.  Both steps are no-ops when test_16 skipped.
+        # A volume still attached to a VM cannot be deleted, so unwind test_28
+        # first.  Both steps are no-ops when test_28 skipped.
         # KVM host: remember the domain and LUN devices while the VM runs
         host_info = None
         if self.__class__.vm is not None:
@@ -1598,11 +1943,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         self._assert_host_igroups_follow_lun_maps("after volume and pool deletion")
 
     # ------------------------------------------------------------------
-    # Step 20 - delete pool with flexvol predeleted
+    # Step 32 - delete pool with flexvol predeleted
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_20_delete_pool_with_flexvol_predeleted(self):
+    def test_32_delete_pool_with_flexvol_predeleted(self):
         """
         Delete the backing FlexVol directly on ONTAP, then delete the empty
         pool through CloudStack.  Deletion must tolerate the missing volume
@@ -1641,11 +1986,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             )
 
     # ------------------------------------------------------------------
-    # Step 21 - delete pool with igroups predeleted
+    # Step 33 - delete pool with igroups predeleted
     # ------------------------------------------------------------------
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
-    def test_21_delete_pool_with_igroups_predeleted(self):
+    def test_33_delete_pool_with_igroups_predeleted(self):
         """
         Delete the per-host igroups directly on ONTAP, then delete the empty
         pool through CloudStack.  Deletion must tolerate the missing igroups
@@ -1654,7 +1999,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         The igroup name is keyed off the host UUID and the SVM, not the pool,
         so the igroups are shared by every ONTAP pool on that SVM.  This test
         therefore assumes no other pool is in use on the SVM, which holds
-        here because test_11 removed the workflow pools.
+        here because test_17 removed the workflow pools.
 
         The plugin only creates an igroup when a host is first granted access
         to a LUN, so a freshly created empty pool has none.  The test seeds
@@ -1734,5 +2079,204 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
                 self.__class__.pool2, flexvol_name=pool.name
             )
 
+    # ------------------------------------------------------------------
+    # Steps 21-25 - igroup handling on VM start, stop, attach, and detach
+    # ------------------------------------------------------------------
+
+    IGROUP_STALE_IQN = "iqn.1994-05.com.example:ontap-igroup-stale"
+    IGROUP_WRONG_IQN = "iqn.1994-05.com.example:ontap-igroup-wrong"
+
+    def _igroup_preflight(self):
+        pool = self.__class__.pool
+        if pool is None:
+            self.skipTest("Shared pool absent - test_09 must pass first")
+        if self._other_ontap_pools_on_svm(pool.id):
+            self.skipTest(
+                "igroup tests need exclusive SVM use on '%s'"
+                % self.svm_name
+            )
+        if self.__class__.template_id is None:
+            self.skipTest(
+                "No ready user KVM template in the zone - cannot deploy a VM"
+            )
+        for host in self.cluster_hosts or []:
+            iqn = self.host_iqn(host)
+            if iqn and iqn.startswith("iqn."):
+                return host, iqn
+        self.skipTest("No cluster host advertises an iSCSI IQN")
+
+    def _igroup_new_state(self, suffix, host, iqn):
+        return {
+            "pool": self.__class__.pool,
+            "host": host,
+            "iqn": iqn,
+            "igroup": self._igroup_name(host.id),
+            "vm": None,
+            "vol": None,
+        }
+
+    def _igroup_deploy_vm(self, state):
+        cmd = deployVirtualMachineAPI.deployVirtualMachineCmd()
+        cmd.zoneid = self.zone.id
+        cmd.templateid = self.__class__.template_id
+        cmd.serviceofferingid = self.__class__.service_offering_id
+        cmd.account = self.account.name
+        cmd.domainid = self.domain.id
+        cmd.hostid = state["host"].id
+        if self.__class__.network_id:
+            cmd.networkids = self.__class__.network_id
+        state["vm"] = self._deploy_vm(cmd)
+        self._poll_vm_state(state["vm"].id, "Running", timeout=900)
+
+    def _igroup_stop_vm(self, state):
+        cmd = stopVirtualMachineAPI.stopVirtualMachineCmd()
+        cmd.id = state["vm"].id
+        cmd.forced = True
+        self.apiClient.stopVirtualMachine(cmd)
+        self._poll_vm_state(state["vm"].id, "Stopped", timeout=900)
+
+    def _igroup_start_vm(self, state):
+        vm_id = state["vm"].id
+        self._wait_for_routers_healthy()
+        cmd = startVirtualMachineAPI.startVirtualMachineCmd()
+        cmd.id = vm_id
+        self.apiClient.startVirtualMachine(cmd)
+        started = time.time()
+        state_now = ""
+        while time.time() - started < 900:
+            list_cmd = listVirtualMachinesAPI.listVirtualMachinesCmd()
+            list_cmd.id = vm_id
+            vms = self.apiClient.listVirtualMachines(list_cmd) or []
+            state_now = ((vms[0].state if vms else "") or "").lower()
+            if state_now == "running":
+                return
+            if state_now in ("stopped", "error") and time.time() - started > 60:
+                self.fail(
+                    "VM %s did not start; state is '%s'" % (vm_id, state_now)
+                )
+            time.sleep(10)
+        self.fail(
+            "VM %s did not reach Running within 900s (last: '%s')"
+            % (vm_id, state_now)
+        )
+
+    def _igroup_attach_volume(self, state):
+        vol = self._create_volume(state["pool"].id)
+        state["vol"] = vol
+        cmd = attachVolumeAPI.attachVolumeCmd()
+        cmd.id = vol.id
+        cmd.virtualmachineid = state["vm"].id
+        self.apiClient.attachVolume(cmd)
+        attached_to = self._poll_volume_attached(vol.id)
+        self.assertEqual(
+            attached_to, state["vm"].id,
+            "volume %s should attach to VM %s" % (vol.id, state["vm"].id),
+        )
+
+    def _igroup_detach_volume(self, state):
+        cmd = detachVolumeAPI.detachVolumeCmd()
+        cmd.id = state["vol"].id
+        self.apiClient.detachVolume(cmd)
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            vol = self._get_cs_volume(state["vol"].id)
+            if vol is not None and not getattr(vol, "virtualmachineid", None):
+                return
+            time.sleep(5)
+        self.fail("volume %s still reports a VM after detach" % state["vol"].id)
+
+    def _igroup_igroup_initiators(self, state):
+        igroup = self.ontap.get_igroup(self.svm_name, state["igroup"])
+        return set(self._igroup_initiators(igroup) or ())
+
+    def _igroup_set_igroup_initiators(self, state, iqns):
+        if self.ontap.get_igroup(self.svm_name, state["igroup"]) is None:
+            self.ontap.create_empty_igroup(self.svm_name, state["igroup"])
+        current = self._igroup_igroup_initiators(state)
+        for iqn in sorted(current - set(iqns)):
+            self.ontap.remove_igroup_initiator(
+                self.svm_name, state["igroup"], iqn
+            )
+        for iqn in sorted(set(iqns) - current):
+            self.ontap.add_igroup_initiator(
+                self.svm_name, state["igroup"], iqn
+            )
+
+    def _igroup_lun_maps(self, state):
+        maps = self.ontap.list_lun_maps_for_volume(
+            self.svm_name, state["pool"].name
+        )
+        return [
+            m for m in maps
+            if m.get("igroup", {}).get("name") == state["igroup"]
+        ]
+
+    def _igroup_lun_map_names(self, state):
+        return sorted(m["lun"]["name"] for m in self._igroup_lun_maps(state))
+
+    def _igroup_flexvol_lun_names(self, state):
+        return sorted(
+            r["name"] for r in self.ontap.list_luns_in_volume(
+                self.svm_name, state["pool"].name
+            )
+        )
+
+    def _igroup_destroy_vm(self, vm):
+        try:
+            stop = stopVirtualMachineAPI.stopVirtualMachineCmd()
+            stop.id = vm.id
+            stop.forced = True
+            self.apiClient.stopVirtualMachine(stop)
+        except Exception:
+            pass
+        cmd = destroyVirtualMachineAPI.destroyVirtualMachineCmd()
+        cmd.id = vm.id
+        cmd.expunge = True
+        self.apiClient.destroyVirtualMachine(cmd)
+
+    def _assert_igroup_vm_gone(self, vm_id):
+        cmd = listVirtualMachinesAPI.listVirtualMachinesCmd()
+        cmd.id = vm_id
+        vms = self.apiClient.listVirtualMachines(cmd) or []
+        state = ((vms[0].state if vms else "expunged") or "").lower()
+        self.assertIn(
+            state, ("expunged", "destroyed", "expunging"),
+            "VM %s should be gone after destroy, state is '%s'" % (vm_id, state),
+        )
+
+    def _igroup_cleanup(self, state):
+        if not state:
+            return
+        # Destroy the VM and delete the data volume first so their LUN maps
+        # are gone; ONTAP refuses to change initiators on a mapped igroup.
+        if state.get("vm") is not None:
+            try:
+                self._igroup_destroy_vm(state["vm"])
+            except Exception as exc:
+                logger.warning(
+                    "igroup cleanup: could not destroy VM '%s': %s",
+                    state["vm"].id, exc,
+                )
+        if state.get("vol") is not None:
+            try:
+                self._detach_volume_if_attached(state["vol"].id)
+                cmd = deleteVolumeAPI.deleteVolumeCmd()
+                cmd.id = state["vol"].id
+                self.apiClient.deleteVolume(cmd)
+            except Exception as exc:
+                logger.warning(
+                    "igroup cleanup: could not delete volume '%s': %s",
+                    state["vol"].id, exc,
+                )
+        try:
+            for lun_map in self._igroup_lun_maps(state):
+                self.ontap.delete_lun_map(lun_map)
+            if self.ontap.get_igroup(self.svm_name, state["igroup"]) is not None:
+                self.ontap.delete_igroup(self.svm_name, state["igroup"])
+        except Exception as exc:
+            logger.warning(
+                "igroup cleanup: could not delete igroup '%s': %s",
+                state["igroup"], exc,
+            )
 
     # ------------------------------------------------------------------
