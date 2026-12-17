@@ -954,8 +954,8 @@ public class StorageManagerImpl extends ManagerBase implements StorageManager, C
         if (!pool.getHypervisor().equals(HypervisorType.KVM) && !pool.getHypervisor().equals((HypervisorType.Simulator))) {
             throw new InvalidParameterValueException("NFS options can only be set for the hypervisor type " + HypervisorType.KVM);
         }
-        if (!pool.getPoolType().equals(StoragePoolType.NetworkFilesystem)) {
-            throw new InvalidParameterValueException("NFS options can only be set on pool type " + StoragePoolType.NetworkFilesystem);
+        if (pool.getPoolType() == null || !pool.getPoolType().isNfsExport()) {
+            throw new InvalidParameterValueException("NFS options can only be set on pool type " + StoragePoolType.NetworkFilesystem + " or " + StoragePoolType.OntapNFS);
         }
         if (!pool.isInMaintenance()) {
             throw new InvalidParameterValueException("The storage pool should be in maintenance mode to edit nfs options");
@@ -1711,7 +1711,7 @@ public class StorageManagerImpl extends ManagerBase implements StorageManager, C
     @Override
     public Pair<Map<String, String>, Boolean> getStoragePoolNFSMountOpts(StoragePool pool, Map<String, String> details) {
         boolean details_added = false;
-        if (!pool.getPoolType().equals(Storage.StoragePoolType.NetworkFilesystem)) {
+        if (pool.getPoolType() == null || !pool.getPoolType().isNfsExport()) {
             return new Pair<>(details, details_added);
         }
 

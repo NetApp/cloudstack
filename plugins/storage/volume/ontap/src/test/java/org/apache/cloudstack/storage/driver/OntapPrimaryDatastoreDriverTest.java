@@ -3351,6 +3351,16 @@ class OntapPrimaryDatastoreDriverTest {
     @Test
     void testIsStorageSupportHA_ReturnsTrue() {
         assertTrue(driver.isStorageSupportHA(Storage.StoragePoolType.NetworkFilesystem));
+        assertTrue(driver.isStorageSupportHA(Storage.StoragePoolType.OntapNFS));
+    }
+
+    @Test
+    void testGetImageFormat_OntapNfsIsQcow2() throws Exception {
+        when(storagePool.getHypervisor()).thenReturn(HypervisorType.KVM);
+        when(storagePool.getPoolType()).thenReturn(Storage.StoragePoolType.OntapNFS);
+        Method method = OntapPrimaryDatastoreDriver.class.getDeclaredMethod("getImageFormat", StoragePoolVO.class);
+        method.setAccessible(true);
+        assertEquals(Storage.ImageFormat.QCOW2, method.invoke(driver, storagePool));
     }
 
     @Test

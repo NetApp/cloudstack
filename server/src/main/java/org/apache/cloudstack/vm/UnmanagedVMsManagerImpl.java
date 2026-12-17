@@ -217,15 +217,15 @@ public class UnmanagedVMsManagerImpl implements UnmanagedVMsManager {
             Arrays.asList(Hypervisor.HypervisorType.VMware, Hypervisor.HypervisorType.KVM);
 
     private static final List<Storage.StoragePoolType> forceConvertToPoolAllowedTypes =
-            Arrays.asList(Storage.StoragePoolType.NetworkFilesystem, Storage.StoragePoolType.Filesystem,
-                    Storage.StoragePoolType.SharedMountPoint);
+            Arrays.asList(Storage.StoragePoolType.NetworkFilesystem, Storage.StoragePoolType.OntapNFS,
+                    Storage.StoragePoolType.Filesystem, Storage.StoragePoolType.SharedMountPoint);
     private static final List<Storage.StoragePoolType> vddkDirectConvertToPoolAllowedTypes =
-            Arrays.asList(Storage.StoragePoolType.NetworkFilesystem, Storage.StoragePoolType.Filesystem,
-                    Storage.StoragePoolType.SharedMountPoint, Storage.StoragePoolType.RBD,
-                    Storage.StoragePoolType.Linstor);
+            Arrays.asList(Storage.StoragePoolType.NetworkFilesystem, Storage.StoragePoolType.OntapNFS,
+                    Storage.StoragePoolType.Filesystem, Storage.StoragePoolType.SharedMountPoint,
+                    Storage.StoragePoolType.RBD, Storage.StoragePoolType.Linstor);
     private static final List<Storage.StoragePoolType> stagedConversionDestinationPoolTypes =
-            Arrays.asList(Storage.StoragePoolType.NetworkFilesystem, Storage.StoragePoolType.RBD,
-                    Storage.StoragePoolType.Linstor);
+            Arrays.asList(Storage.StoragePoolType.NetworkFilesystem, Storage.StoragePoolType.OntapNFS,
+                    Storage.StoragePoolType.RBD, Storage.StoragePoolType.Linstor);
     private static final String DETAIL_VDDK_TRANSPORTS = "vddk.transports";
     private static final String DETAIL_VDDK_THUMBPRINT = "vddk.thumbprint";
 
@@ -2959,7 +2959,7 @@ public class UnmanagedVMsManagerImpl implements UnmanagedVMsManager {
             logFailureAndThrowException("Please select the same host as convert and importing host and " +
                     "set forceconvertopool to true to use a local storage pool for conversion");
         }
-        if (!forceConvertToPool && selectedStoragePool.getPoolType() != Storage.StoragePoolType.NetworkFilesystem) {
+        if (!forceConvertToPool && (selectedStoragePool.getPoolType() == null || !selectedStoragePool.getPoolType().isNfsExport())) {
             logFailureAndThrowException(String.format("The storage pool %s is not supported for temporary conversion location," +
                     "only NFS storage pools are supported when forceconverttopool is set to false", selectedStoragePool.getName()));
         }

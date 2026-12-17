@@ -445,7 +445,7 @@ public class KVMStoragePoolManager {
 
     public synchronized boolean deleteStoragePool(StoragePoolType type, String uuid) {
         StorageAdaptor adaptor = getStorageAdaptor(type);
-        if (type == StoragePoolType.NetworkFilesystem) {
+        if (type != null && type.isNfsExport()) {
             _haMonitor.removeStoragePool(uuid);
         }
         boolean deleteStatus = adaptor.deleteStoragePool(uuid);
@@ -458,7 +458,7 @@ public class KVMStoragePoolManager {
     public boolean deleteStoragePool(StoragePoolType type, String uuid, Map<String, String> details) {
         StorageAdaptor adaptor = getStorageAdaptor(type);
         boolean deleteStatus;
-        if (type == StoragePoolType.NetworkFilesystem) {
+        if (type != null && type.isNfsExport()) {
             _haMonitor.unregisterStoragePool(uuid);
             deleteStatus = adaptor.deleteStoragePool(uuid);
         } else {

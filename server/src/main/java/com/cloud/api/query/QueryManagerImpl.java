@@ -3319,8 +3319,10 @@ public class QueryManagerImpl extends MutualExclusiveIdsManagerBase implements Q
     }
 
     private void setPoolResponseNFSMountOptions(StoragePoolResponse poolResponse, Long poolId) {
-        if (Storage.StoragePoolType.NetworkFilesystem.toString().equals(poolResponse.getType()) &&
-                HypervisorType.KVM.toString().equals(poolResponse.getHypervisor())) {
+        String poolType = poolResponse.getType();
+        boolean nfsExport = Storage.StoragePoolType.NetworkFilesystem.toString().equals(poolType)
+                || Storage.StoragePoolType.OntapNFS.toString().equals(poolType);
+        if (nfsExport && HypervisorType.KVM.toString().equals(poolResponse.getHypervisor())) {
             StoragePoolDetailVO detail = _storagePoolDetailsDao.findDetail(poolId, ApiConstants.NFS_MOUNT_OPTIONS);
             if (detail != null) {
                 poolResponse.setNfsMountOpts(detail.getValue());

@@ -266,8 +266,8 @@ public class OntapPrimaryDatastoreLifecycleTest {
     }
 
     @Test
-    public void testInitialize_nfsPoolKeepsNetworkFilesystemType() {
-        assertEquals(Storage.StoragePoolType.NetworkFilesystem, initializeAndCapturePoolType("NFS3"));
+    public void testInitialize_nfsPoolUsesOntapNfsType() {
+        assertEquals(Storage.StoragePoolType.OntapNFS, initializeAndCapturePoolType("NFS3"));
     }
 
     private Long initializeAndCaptureCapacityIops(Map<String, Object> dsInfos) {
@@ -2175,7 +2175,7 @@ public class OntapPrimaryDatastoreLifecycleTest {
             assertEquals("10.1.1.1", p.getHost());
             assertEquals(OntapStorageConstants.NFS3_PORT, p.getPort());
             assertEquals("/pool1", p.getPath());
-            assertEquals(com.cloud.storage.Storage.StoragePoolType.NetworkFilesystem, p.getType());
+            assertEquals(com.cloud.storage.Storage.StoragePoolType.OntapNFS, p.getType());
             assertEquals("tag", p.getTags());
             assertEquals(Boolean.TRUE, p.isTagARule());
             assertNotNull(p.getUuid());

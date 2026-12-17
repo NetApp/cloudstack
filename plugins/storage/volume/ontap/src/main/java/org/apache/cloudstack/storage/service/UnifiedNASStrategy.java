@@ -63,7 +63,6 @@ import com.cloud.agent.api.storage.ResizeVolumeCommand;
 import com.cloud.agent.api.to.StorageFilerTO;
 import com.cloud.host.HostVO;
 import com.cloud.storage.ResizeVolumePayload;
-import com.cloud.storage.Storage;
 import com.cloud.storage.VolumeVO;
 import com.cloud.storage.dao.VolumeDao;
 import com.cloud.utils.exception.CloudRuntimeException;
@@ -655,7 +654,11 @@ public class UnifiedNASStrategy extends NASStrategy {
                 throw new CloudRuntimeException("Volume not found with id: " + volumeId);
             }
             String volumeUuid = volumeInfo.getUuid();
-            volume.setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+            StoragePoolVO storagePool = primaryDataStoreDao.findById(Long.parseLong(dataStoreId));
+            if (storagePool == null) {
+                throw new CloudRuntimeException("Storage pool not found with id: " + dataStoreId);
+            }
+            volume.setPoolType(storagePool.getPoolType());
             volume.setPoolId(Long.parseLong(dataStoreId));
             volume.setPath(volumeUuid);  // Filename for qcow2 file
             volumeDao.update(volume.getId(), volume);

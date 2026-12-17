@@ -150,7 +150,7 @@ export default {
   computed: {
     canUpdateNFSMountOpts () {
       if (isAdmin() === false) return false
-      if (this.resource.type === 'NetworkFilesystem' && this.resource.state === 'Maintenance' &&
+      if ((this.resource.type === 'NetworkFilesystem' || this.resource.type === 'OntapNFS') && this.resource.state === 'Maintenance' &&
           (this.resource.hypervisor === 'KVM' || this.resource.hypervisor === 'Simulator')) {
         return true
       }

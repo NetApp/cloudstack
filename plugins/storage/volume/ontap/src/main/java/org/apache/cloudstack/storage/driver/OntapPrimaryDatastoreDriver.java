@@ -2729,6 +2729,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             case OntapiSCSI:
                 return Storage.ImageFormat.RAW;
             case NetworkFilesystem:
+            case OntapNFS:
                 return Storage.ImageFormat.QCOW2;
             default:
                 throw new CloudRuntimeException("Unsupported pool type [" +  spType + "] for ONTAP image format resolution");

@@ -252,7 +252,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
                 if (sourceStoragePool.getId() == destStoragePool.getId()) {
                     continue;
                 }
-                boolean isNfsDestination = destStoragePool.getPoolType() == StoragePoolType.NetworkFilesystem;
+                boolean isNfsDestination = isNfsExport(destStoragePool.getPoolType());
 
                 VolumeVO destVolume = duplicateVolumeOnAnotherStorage(srcVolume, destStoragePool);
                 VolumeInfo destVolumeInfo = _volumeDataFactory.getVolume(destVolume.getId(), destDataStore);
@@ -613,7 +613,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
             return;
         }
         StoragePoolVO destPool = _storagePoolDao.findById(destVolumeInfo.getPoolId());
-        if (destPool == null || destPool.getPoolType() != StoragePoolType.NetworkFilesystem
+        if (destPool == null || !isNfsExport(destPool.getPoolType())
                 || !DataStoreProvider.ONTAP_PLUGIN_NAME.equals(destPool.getStorageProviderName())) {
             return;
         }
@@ -676,7 +676,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
     }
 
     private String getVolumeIdentifier(VolumeInfo volumeInfo, StoragePoolVO storagePoolVO) {
-        if (storagePoolVO != null && storagePoolVO.getPoolType() == StoragePoolType.NetworkFilesystem) {
+        if (storagePoolVO != null && isNfsExport(storagePoolVO.getPoolType())) {
             return volumeInfo.getUuid();
         }
         return volumeInfo.get_iScsiName();
@@ -739,7 +739,7 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
         StoragePoolVO srcStoragePoolVO = _storagePoolDao.findById(srcVolumeInfo.getPoolId());
         StoragePoolVO destStoragePoolVO = _storagePoolDao.findById(destVolumeInfo.getPoolId());
         return srcStoragePoolVO != null && destStoragePoolVO != null
-                && srcStoragePoolVO.getPoolType() == StoragePoolType.NetworkFilesystem
+                && isNfsExport(srcStoragePoolVO.getPoolType())
                 && isSupportedOntapMigrationPoolPair(srcStoragePoolVO, destStoragePoolVO);
     }
 
@@ -770,8 +770,25 @@ public class OntapDataMotionStrategy implements DataMotionStrategy {
                 && isSameSvm
                 && StringUtils.isNotBlank(srcProtocol)
                 && srcProtocol.equalsIgnoreCase(destProtocol)
-                && srcStoragePoolVO.getPoolType() != null
-                && srcStoragePoolVO.getPoolType() == destStoragePoolVO.getPoolType();
+                && sameOntapStoragePoolType(srcStoragePoolVO.getPoolType(), destStoragePoolVO.getPoolType());
+    }
+
+    /**
+     * {@code NetworkFilesystem} and {@code OntapNFS} are the same qcow2 export. An older ONTAP NFS
+     * pool can migrate to a pool created after the type split. iSCSI still has to match exactly.
+     */
+    private boolean sameOntapStoragePoolType(StoragePoolType left, StoragePoolType right) {
+        if (left == null || right == null) {
+            return false;
+        }
+        if (left == right) {
+            return true;
+        }
+        return isNfsExport(left) && isNfsExport(right);
+    }
+
+    private boolean isNfsExport(StoragePoolType poolType) {
+        return poolType != null && poolType.isNfsExport();
     }
 
     private void checkUnsupportedOntapCrossProtocolMigration(VolumeInfo srcVolumeInfo, VolumeInfo destVolumeInfo) {

@@ -2641,11 +2641,11 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
             return "CLVM";
         } else if (poolType == StoragePoolType.CLVM_NG) {
             return "CLVM_NG";
-        } else if ((poolType == StoragePoolType.NetworkFilesystem
+        } else if (((poolType != null && poolType.isNfsExport())
                 || poolType == StoragePoolType.SharedMountPoint
                 || poolType == StoragePoolType.Filesystem
                 || poolType == StoragePoolType.Gluster)
-                && volFormat == PhysicalDiskFormat.QCOW2 ) {
+                && volFormat == PhysicalDiskFormat.QCOW2) {
             return "QCOW2";
         } else if (poolType == StoragePoolType.Linstor) {
             return RESIZE_NOTIFY_ONLY;
@@ -3781,7 +3781,7 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
                 } else if (dataStore instanceof PrimaryDataStoreTO) {
                     //In order to support directly downloaded ISOs
                     PrimaryDataStoreTO primaryDataStoreTO = (PrimaryDataStoreTO) dataStore;
-                    if (primaryDataStoreTO.getPoolType().equals(StoragePoolType.NetworkFilesystem)) {
+                    if (primaryDataStoreTO.getPoolType() != null && primaryDataStoreTO.getPoolType().isNfsExport()) {
                         String psHost = primaryDataStoreTO.getHost();
                         String psPath = primaryDataStoreTO.getPath();
                         dataStoreUrl = "nfs://" + psHost + File.separator + psPath;
@@ -3806,7 +3806,7 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
 
             if (volume.getType() != Volume.Type.ISO
                     && physicalDisk != null && physicalDisk.getFormat() == PhysicalDiskFormat.QCOW2
-                    && (pool.getType() == StoragePoolType.NetworkFilesystem
+                    && ((pool.getType() != null && pool.getType().isNfsExport())
                     || pool.getType() == StoragePoolType.SharedMountPoint
                     || pool.getType() == StoragePoolType.Filesystem
                     || pool.getType() == StoragePoolType.Gluster

@@ -373,7 +373,7 @@ public class NASBackupProvider extends AdapterBase implements BackupProvider, Co
             }
             boolean checkpointCapable = ScopeType.HOST.equals(pool.getScope())
                     || Storage.StoragePoolType.SharedMountPoint.equals(pool.getPoolType())
-                    || Storage.StoragePoolType.NetworkFilesystem.equals(pool.getPoolType());
+                    || (pool.getPoolType() != null && pool.getPoolType().isNfsExport());
             if (!checkpointCapable) {
                 LOG.debug("VM {} volume {} is on {} (scope {}) which cannot carry checkpoints — forcing legacy full",
                         vm.getInstanceName(), volume.getUuid(), pool.getPoolType(), pool.getScope());

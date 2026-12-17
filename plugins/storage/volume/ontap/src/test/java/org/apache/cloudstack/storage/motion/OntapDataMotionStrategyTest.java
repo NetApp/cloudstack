@@ -871,6 +871,7 @@ public class OntapDataMotionStrategyTest {
         Map<String, String> base = ontapDetails("10.0.0.1", "svm1", null, "NFS3");
 
         assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.NetworkFilesystem));
+        assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "NFS3"), StoragePoolType.OntapNFS));
         // protocol comparison ignores case
         assertTrue(offlineMigrationUsesCopyCommand(base, ontapDetails("10.0.0.1", "svm1", null, "nfs3"), StoragePoolType.NetworkFilesystem));
         // matching SVM UUIDs win even when the SVM names differ

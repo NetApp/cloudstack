@@ -33,6 +33,10 @@ import java.util.List;
  */
 public interface HighAvailabilityManager extends Manager {
 
+    /**
+     * Pool types whose heartbeat is skipped unless libvirt reports a running storage pool.
+     * OntapNFS is omitted: the agent mounts that export itself, so a libvirt lookup would drop it.
+     */
     List<StoragePoolType> LIBVIRT_STORAGE_POOL_TYPES_WITH_HA_SUPPORT = List.of(StoragePoolType.NetworkFilesystem, StoragePoolType.SharedMountPoint);
 
     ConfigKey<Boolean> ForceHA = new ConfigKey<>("Advanced", Boolean.class, "force.ha", "false",

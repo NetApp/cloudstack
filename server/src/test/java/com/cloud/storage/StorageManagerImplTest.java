@@ -783,7 +783,8 @@ public class StorageManagerImplTest {
         pool.setPoolType(Storage.StoragePoolType.FiberChannel);
         InvalidParameterValueException exception = assertThrows(InvalidParameterValueException.class,
                 () -> storageManagerImpl.checkNFSMountOptionsForUpdate(details, pool, accountId));
-        Assert.assertEquals(exception.getMessage(), "NFS options can only be set on pool type " + Storage.StoragePoolType.NetworkFilesystem);
+        Assert.assertEquals(exception.getMessage(), "NFS options can only be set on pool type " + Storage.StoragePoolType.NetworkFilesystem
+                + " or " + Storage.StoragePoolType.OntapNFS);
     }
 
     @Test
@@ -842,6 +843,22 @@ public class StorageManagerImplTest {
         StoragePoolVO pool = new StoragePoolVO();
         pool.setId(poolId);
         pool.setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+        Mockito.when(storagePoolDetailsDao.findDetail(poolId, ApiConstants.NFS_MOUNT_OPTIONS)).thenReturn(nfsMountOpts);
+
+        Pair<Map<String, String>, Boolean> details = storageManagerImpl.getStoragePoolNFSMountOpts(pool, null);
+        Assert.assertEquals(details.second(), true);
+        Assert.assertEquals(details.first().get(key), value);
+    }
+
+    @Test
+    public void testGetStoragePoolMountOptionsForOntapNfs() {
+        Long poolId = 1L;
+        String key = "nfsmountopts";
+        String value = "vers=3";
+        StoragePoolDetailVO nfsMountOpts = new StoragePoolDetailVO(poolId, key, value, true);
+        StoragePoolVO pool = new StoragePoolVO();
+        pool.setId(poolId);
+        pool.setPoolType(Storage.StoragePoolType.OntapNFS);
         Mockito.when(storagePoolDetailsDao.findDetail(poolId, ApiConstants.NFS_MOUNT_OPTIONS)).thenReturn(nfsMountOpts);
 
         Pair<Map<String, String>, Boolean> details = storageManagerImpl.getStoragePoolNFSMountOpts(pool, null);
