@@ -516,7 +516,13 @@ class OntapRestClient:
         uuid = igroup.get("uuid")
         if not uuid:
             raise RuntimeError("ONTAP igroup '%s' has no UUID" % igroup_name)
-        self._delete("/protocols/san/igroups/%s" % uuid)
+        # An igroup that still has LUN maps (a stopped VM's data LUN stays
+        # mapped) is refused with 409 unless the delete is forced; removing it
+        # out of band also drops those maps, which is what these tests model.
+        self._delete(
+            "/protocols/san/igroups/%s" % uuid,
+            params={"allow_delete_while_mapped": "true"},
+        )
 
     def add_igroup_initiator(self, svm_name, igroup_name, initiator_iqn):
         """Add one initiator IQN to an existing igroup."""

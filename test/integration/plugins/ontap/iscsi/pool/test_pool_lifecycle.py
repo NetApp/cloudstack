@@ -93,8 +93,12 @@ from marvin.cloudstackAPI import (
     deployVirtualMachine as deployVirtualMachineAPI,
     destroyVirtualMachine as destroyVirtualMachineAPI,
     detachVolume as detachVolumeAPI,
+    listRouters as listRoutersAPI,
     listVirtualMachines as listVirtualMachinesAPI,
+    restartNetwork as restartNetworkAPI,
+    startRouter as startRouterAPI,
     startVirtualMachine as startVirtualMachineAPI,
+    stopRouter as stopRouterAPI,
     stopVirtualMachine as stopVirtualMachineAPI,
     updateStoragePool as updateStoragePoolAPI,
 )
@@ -1226,6 +1230,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         """Delete host igroup while VM stopped; start VM recreates it."""
         host, iqn = self._igroup_preflight()
         state = self._igroup_new_state("Igroup29", host, iqn)
+        stopped_routers = []
         try:
             self._igroup_deploy_vm(state)
             self._igroup_attach_volume(state)
@@ -1235,11 +1240,16 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
                 "precondition: data LUN should be mapped while VM runs",
             )
             self._igroup_stop_vm(state)
+            # Stop the guest router so its ROOT LUN on this pool is unmapped
+            # from the shared per-host igroup before deleting the igroup.
+            stopped_routers = self._igroup_stop_routers()
             self.ontap.delete_igroup(self.svm_name, state["igroup"])
             self.assertIsNone(
                 self.ontap.get_igroup(self.svm_name, state["igroup"]),
                 "igroup should be absent before VM start",
             )
+            self._igroup_start_routers(stopped_routers)
+            stopped_routers = []
             self._igroup_start_vm(state)
             self.assertEqual(
                 self._igroup_igroup_initiators(state), {iqn},
@@ -1253,6 +1263,8 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
                 state["vm"].id, state["vol"].id, "igroup-deleted"
             )
         finally:
+            if stopped_routers:
+                self._igroup_start_routers(stopped_routers)
             self._igroup_cleanup(state)
 
     @attr(tags=["iscsi_workflow"], required_hardware=True)
@@ -1368,6 +1380,7 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
                 self.ontap.get_igroup(self.svm_name, state["igroup"]),
                 "igroup should be gone after out-of-band delete",
             )
+            self._igroup_recover_router()
             self._igroup_stop_vm(state)
             self._igroup_detach_volume(state)
             self._igroup_destroy_vm(state["vm"])
@@ -2244,6 +2257,60 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             "VM %s should be gone after destroy, state is '%s'" % (vm_id, state),
         )
 
+    def _igroup_stop_routers(self):
+        """Stop running guest routers for the test account so their ROOT LUNs
+        are unmapped from the shared per-host igroup cleanly."""
+        cmd = listRoutersAPI.listRoutersCmd()
+        cmd.listall = True
+        if self.zone is not None:
+            cmd.zoneid = self.zone.id
+        if self.account is not None:
+            cmd.account = self.account.name
+            cmd.domainid = self.account.domainid
+        stopped = []
+        for router in self.apiClient.listRouters(cmd) or []:
+            if (getattr(router, "state", "") or "").lower() == "running":
+                stop_cmd = stopRouterAPI.stopRouterCmd()
+                stop_cmd.id = router.id
+                stop_cmd.forced = True
+                self.apiClient.stopRouter(stop_cmd)
+                stopped.append(router.id)
+        return stopped
+
+    def _igroup_start_routers(self, router_ids):
+        """Start previously stopped guest routers and wait until healthy."""
+        for router_id in router_ids or []:
+            try:
+                start_cmd = startRouterAPI.startRouterCmd()
+                start_cmd.id = router_id
+                self.apiClient.startRouter(start_cmd)
+            except Exception as exc:
+                logger.warning("igroup: could not start router '%s': %s", router_id, exc)
+        if router_ids:
+            self._wait_for_routers_healthy()
+
+    def _igroup_recover_router(self):
+        """Rebuild the guest router after the host igroup was removed.
+
+        The router's ROOT disk is a LUN on this pool, mapped through the same
+        per-host igroup the tests delete.  Removing the igroup (or its maps)
+        out of band unmaps the running router's disk, after which every VM
+        deploy fails with "Unable to apply userdata and password entry on
+        router".  Restarting the network with cleanup recreates the router and
+        the driver maps its LUN again.
+        """
+        if not self.__class__.network_id:
+            return
+        try:
+            cmd = restartNetworkAPI.restartNetworkCmd()
+            cmd.id = self.__class__.network_id
+            cmd.cleanup = True
+            self.apiClient.restartNetwork(cmd)
+        except Exception as exc:
+            logger.warning("igroup: could not restart router network: %s", exc)
+            return
+        self._wait_for_routers_healthy()
+
     def _igroup_cleanup(self, state):
         if not state:
             return
@@ -2278,5 +2345,6 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
                 "igroup cleanup: could not delete igroup '%s': %s",
                 state["igroup"], exc,
             )
+        self._igroup_recover_router()
 
     # ------------------------------------------------------------------
