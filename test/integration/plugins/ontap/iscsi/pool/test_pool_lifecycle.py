@@ -108,7 +108,7 @@ from marvin.lib.common import list_storage_pools
 
 from ontap_test_base import (
     OntapRestClient, OntapTestBase, REQUIRED_ONTAP_DETAIL_KEYS,
-    _wait_for_vm_state, assert_pool_input_rejected, delete_non_kvm_cluster,
+    _wait_for_vm_state, delete_non_kvm_cluster,
     get_datacenter_config, get_or_create_non_kvm_cluster, log_progress,
     run_invalid_capacitybytes_rejections,
 )
@@ -582,9 +582,6 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
     # Steps 03-08 - reject invalid pool inputs
     # ------------------------------------------------------------------
 
-    def _cleanup_rejected_pool(self, pool, pool_name):
-        self._cleanup_throwaway_pool(pool, flexvol_name=pool_name)
-
     def _base_pool_details(self):
         return dict(self.testdata[TestData.primaryStorage]["details"])
 
@@ -620,14 +617,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
     @attr(tags=["iscsi_workflow"], required_hardware=True)
     def test_03_reject_managed_false(self):
         """Reject pool creation when managed=false."""
-        assert_pool_input_rejected(
-            self,
+        self._assert_pool_input_rejected(
             "managed false",
             lambda name: self._create_pool_with_overrides(
                 pool_name=name, managed=False
-            ),
-            self._cleanup_rejected_pool,
-            (("ONTAP primary storage must be managed",),),
+            ),            (("ONTAP primary storage must be managed",),),
             logger,
         )
 
@@ -636,17 +630,14 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         """Reject pool creation on a non-KVM cluster."""
         cluster, created = get_or_create_non_kvm_cluster(self, logger)
         try:
-            assert_pool_input_rejected(
-                self,
+            self._assert_pool_input_rejected(
                 "non-kvm cluster",
                 lambda name: self._create_pool_with_overrides(
                     pool_name=name,
                     cluster_id=cluster.id,
                     pod_id=cluster.podid,
                     hypervisor=getattr(cluster, "hypervisortype", "XenServer"),
-                ),
-                self._cleanup_rejected_pool,
-                (("supported only for KVM hypervisor",),),
+                ),                (("supported only for KVM hypervisor",),),
                 logger,
             )
         finally:
@@ -659,27 +650,21 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         for key in REQUIRED_ONTAP_DETAIL_KEYS:
             details = self._base_pool_details()
             del details[key]
-            assert_pool_input_rejected(
-                self,
+            self._assert_pool_input_rejected(
                 "missing %s" % key,
                 lambda name, d=details: self._create_pool_with_overrides(
                     pool_name=name, details=d
-                ),
-                self._cleanup_rejected_pool,
-                (("missing detail", key),),
+                ),                (("missing detail", key),),
                 logger,
             )
 
         details = self._base_pool_details()
         details["extra_key"] = "bar"
-        assert_pool_input_rejected(
-            self,
+        self._assert_pool_input_rejected(
             "unknown key",
             lambda name: self._create_pool_with_overrides(
                 pool_name=name, details=details
-            ),
-            self._cleanup_rejected_pool,
-            (("Unexpected ONTAP detail key in URL: extra_key",),),
+            ),            (("Unexpected ONTAP detail key in URL: extra_key",),),
             logger,
         )
 
@@ -690,14 +675,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
             for label, val in (("whitespace", "   "), ("empty", "")):
                 details = self._base_pool_details()
                 details[key] = val
-                assert_pool_input_rejected(
-                    self,
+                self._assert_pool_input_rejected(
                     "%s %s" % (label, key),
                     lambda name, d=details: self._create_pool_with_overrides(
                         pool_name=name, details=d
-                    ),
-                    self._cleanup_rejected_pool,
-                    (("empty detail", key), ("missing detail", key)),
+                    ),                    (("empty detail", key), ("missing detail", key)),
                     logger,
                 )
 
@@ -706,14 +688,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
         """Reject pool creation when protocol=INVALID, leaving no FlexVol."""
         details = self._base_pool_details()
         details["protocol"] = "INVALID"
-        assert_pool_input_rejected(
-            self,
+        self._assert_pool_input_rejected(
             "bad proto",
             lambda name: self._create_pool_with_overrides(
                 pool_name=name, details=details
-            ),
-            self._cleanup_rejected_pool,
-            None,
+            ),            None,
             logger,
         )
 
@@ -721,14 +700,11 @@ class TestOntapISCSIPoolLifecycle(OntapTestBase):
     def test_08_reject_invalid_capacityiops(self):
         """Reject pool creation with invalid capacityIops (0 and negative values)."""
         for label, value in (("zero capacityiops", 0), ("negative capacityiops", -1)):
-            assert_pool_input_rejected(
-                self,
+            self._assert_pool_input_rejected(
                 label,
                 lambda name, iops=value: self._create_pool_with_overrides(
                     pool_name=name, capacityiops=iops
-                ),
-                self._cleanup_rejected_pool,
-                (
+                ),                (
                     ("IOPS capacity must be greater than 0",),
                     ("invalid value", "capacityiops"),
                 ),

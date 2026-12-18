@@ -1227,51 +1227,6 @@ REQUIRED_ONTAP_DETAIL_KEYS = (
 )
 
 
-def assert_pool_input_rejected(test, label, create_pool, cleanup_pool,
-                               expected_fragments, log):
-    """Assert createStoragePool rejects one invalid input and leaves no residue.
-
-    create_pool(pool_name) calls createStoragePool with the bad input.
-    cleanup_pool(pool, pool_name) removes any pool or FlexVol left behind.
-    expected_fragments is a tuple of fragment groups (any one group must match,
-    case-insensitively), or None to accept any CloudstackAPIException.
-    """
-    test._sweep_tracked_pool2()
-    pool_name = test._throwaway_pool_name(re.sub(r"\W", "", label)[:18])
-    created = None
-    error_text = None
-    try:
-        try:
-            created = create_pool(pool_name)
-            test.__class__.pool2 = created
-        except CloudstackAPIException as exc:
-            error_text = str(exc)
-        if created is not None:
-            test.fail(
-                "[%s] createStoragePool succeeded for '%s'; expected rejection"
-                % (label, pool_name)
-            )
-        log_progress(log, "info", "[%s] rejected as expected: %s",
-                     label, error_text)
-        if expected_fragments is not None:
-            test.assertTrue(
-                any(
-                    all(frag.lower() in error_text.lower() for frag in group)
-                    for group in expected_fragments
-                ),
-                "[%s] rejection message matched none of %s, got: %s"
-                % (label, expected_fragments, error_text),
-            )
-        test._assert_no_pool_named(pool_name)
-        test.assertIsNone(
-            test.ontap.get_volume(pool_name),
-            "[%s] ONTAP FlexVol '%s' exists after a rejected create"
-            % (label, pool_name),
-        )
-    finally:
-        cleanup_pool(created, pool_name)
-
-
 def get_or_create_non_kvm_cluster(test, log):
     """Return (cluster, created_by_test) for a non-KVM cluster in the zone.
 
@@ -3194,6 +3149,46 @@ class OntapTestBase(cloudstackTestCase):
             % (target, used_bytes),
         )
         return target
+
+    def _assert_pool_input_rejected(self, label, create_pool,
+                                    expected_fragments, log):
+        """Assert createStoragePool rejects one invalid input and leaves no residue.
+
+        create_pool(pool_name) calls createStoragePool with the bad input.
+        expected_fragments is a tuple of fragment groups (any one group must match,
+        case-insensitively), or None to accept any CloudstackAPIException.
+        """
+        self._sweep_tracked_pool2()
+        pool_name = self._throwaway_pool_name(re.sub(r"\W", "", label)[:18])
+        created = None
+        error_text = None
+        try:
+            created = create_pool(pool_name)
+            self.__class__.pool2 = created
+        except CloudstackAPIException as exc:
+            error_text = str(exc)
+        if created is not None:
+            self.fail(
+                "[%s] createStoragePool succeeded for '%s'; expected rejection"
+                % (label, pool_name)
+            )
+        log_progress(log, "info", "[%s] rejected as expected: %s",
+                     label, error_text)
+        if expected_fragments is not None:
+            self.assertTrue(
+                any(
+                    all(frag.lower() in error_text.lower() for frag in group)
+                    for group in expected_fragments
+                ),
+                "[%s] rejection message matched none of %s, got: %s"
+                % (label, expected_fragments, error_text),
+            )
+        self._assert_no_pool_named(pool_name)
+        self.assertIsNone(
+            self.ontap.get_volume(pool_name),
+            "[%s] ONTAP FlexVol '%s' exists after a rejected create"
+            % (label, pool_name),
+        )
 
     def _assert_capacity_update_rejected(
             self, cmd_pool_id, capacitybytes, label, verify_pool_id,
