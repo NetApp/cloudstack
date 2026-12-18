@@ -2471,7 +2471,10 @@ public class StorageStrategyTest {
         @Test
         void createStorageVolume_fails_whenJobDoesNotSucceed() {
             StorageStrategy spied = spy(strategy);
-            doReturn(false).when(spied).jobPollForSuccess(eq("job-1"), eq(30), eq(2000));
+            doReturn(false).when(spied).jobPollForSuccess(
+                    eq("job-1"),
+                    eq(OntapStorageConstants.ONTAP_FLEXVOL_RESOLVE_MAX_RETRIES),
+                    eq(OntapStorageConstants.ONTAP_FLEXVOL_JOB_POLL_INTERVAL_MS));
             when(volumeFeignClient.createVolumeWithJob(anyString(), any(Volume.class))).thenReturn(jobResponse("job-1"));
 
             CloudRuntimeException ex = assertThrows(CloudRuntimeException.class,
@@ -2479,7 +2482,10 @@ public class StorageStrategyTest {
 
             assertEquals("Failed to create volume: Volume creation job failed for volume: vol1", ex.getMessage());
             assertVol1WasCreated(1, 10L);
-            verify(spied).jobPollForSuccess("job-1", 30, 2000);
+            verify(spied).jobPollForSuccess(
+                    "job-1",
+                    OntapStorageConstants.ONTAP_FLEXVOL_RESOLVE_MAX_RETRIES,
+                    OntapStorageConstants.ONTAP_FLEXVOL_JOB_POLL_INTERVAL_MS);
             verify(volumeFeignClient, never()).getAllVolumes(anyString(), anyMap());
         }
 

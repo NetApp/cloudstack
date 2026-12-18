@@ -256,7 +256,9 @@ class OntapTemplateCacheBase(OntapTestBase):
                         "No Isolated network offering for Advanced zone"
                     )
                 cn = createNetworkAPI.createNetworkCmd()
-                cn.name = "ontap-tmpl-cache-net-%d" % random.randint(0, 9999)
+                cn.name = "ontap-%s-tmpl-cache-net-%d" % (
+                    cls.PROTOCOL_CFG_KEY, random.randint(0, 9999)
+                )
                 cn.displaytext = cn.name
                 cn.networkofferingid = offerings[0].id
                 cn.zoneid = cls.zone.id

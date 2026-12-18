@@ -865,7 +865,7 @@ class TestOntapISCSIPoolWithVolumes(OntapTestBase):
           - the CloudStack pool record is removed
           - the ONTAP FlexVol is deleted and no igroup is left behind
         """
-        other_pools = self._other_ontap_pools_on_svm(None)
+        other_pools = self._other_ontap_pools_on_svm(None, protocol="ISCSI")
         if other_pools:
             self.skipTest(
                 "Pre-deleting SVM-wide igroups requires exclusive SVM use; "
