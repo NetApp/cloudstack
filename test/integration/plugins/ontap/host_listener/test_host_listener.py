@@ -57,6 +57,7 @@ from marvin.cloudstackAPI import (
     addCluster as addClusterAPI,
     deleteHost as deleteHostAPI,
     listClusters as listClustersAPI,
+    listConfigurations as listConfigurationsAPI,
     listRouters as listRoutersAPI,
     stopRouter as stopRouterAPI,
     updateConfiguration as updateConfigurationAPI,
@@ -112,9 +113,7 @@ class TestOntapHostListener(OntapMigrationTestBase):
     single_host_cluster_ready = False
     single_host_cluster_id = None
     group1_vm = None
-    group1_vm_iscsi = None
     group3_vm = None
-    group3_vm_iscsi = None
 
     @classmethod
     def setUpClass(cls):
@@ -131,8 +130,17 @@ class TestOntapHostListener(OntapMigrationTestBase):
     @classmethod
     def _ensure_cross_cluster_migration_enabled(cls):
         """Set migrate.vm.across.clusters=true so zone-pool tests can live-migrate
-        VMs across clusters (required for test_05/06)."""
+        VMs across clusters (required for test_05/06).
+
+        Saves the original value so tearDownClass can restore it.
+        """
         try:
+            list_cmd = listConfigurationsAPI.listConfigurationsCmd()
+            list_cmd.name = "migrate.vm.across.clusters"
+            configs = cls.apiClient.listConfigurations(list_cmd) or []
+            cls._original_migrate_across_clusters = (
+                configs[0].value if configs else None
+            )
             cmd = updateConfigurationAPI.updateConfigurationCmd()
             cmd.name = "migrate.vm.across.clusters"
             cmd.value = "true"
@@ -189,6 +197,20 @@ class TestOntapHostListener(OntapMigrationTestBase):
                 cls.removed_host_info = None
         except Exception as exc:
             logger.warning("Failed to restore removed host in tearDown: %s", exc)
+        try:
+            original = getattr(cls, "_original_migrate_across_clusters", None)
+            if original is not None:
+                cmd = updateConfigurationAPI.updateConfigurationCmd()
+                cmd.name = "migrate.vm.across.clusters"
+                cmd.value = original
+                cls.apiClient.updateConfiguration(cmd)
+                logger.info(
+                    "Restored migrate.vm.across.clusters to %s", original
+                )
+        except Exception as exc:
+            logger.warning(
+                "Could not restore migrate.vm.across.clusters: %s", exc
+            )
         super(TestOntapHostListener, cls).tearDownClass()
 
     # ------------------------------------------------------------------
@@ -691,7 +713,6 @@ class TestOntapHostListener(OntapMigrationTestBase):
 
         new_host = self.__class__._add_host_back(removed)
 
-        keep_host_ip = removed["old_host_ip_to_keep"] if "old_host_ip_to_keep" in removed else None
         # Derive the host that was NOT removed (host_1) to verify its IP persists.
         all_cluster_hosts = self.__class__.hosts_by_cluster.get(
             self.__class__.cluster.id, []
@@ -715,13 +736,6 @@ class TestOntapHostListener(OntapMigrationTestBase):
         self._assert_igroup_snapshot_consistent(
             before_igroups, removed, "test_02_cluster_2hosts_add_host"
         )
-        if self.__class__.group1_vm_iscsi is not None:
-            vm_iscsi_after = self._list_vm_for_cleanup(
-                self.__class__.group1_vm_iscsi.id
-            )
-            self.assertIsNotNone(vm_iscsi_after)
-            self.assertEqual(vm_iscsi_after.state, "Running")
-
         # 3) NFS3 cluster pool with VMs: host_2 IP restored AND host_1 IP present.
         vm_clients = self._wait_for_export_policy_client(
             nfs_vm_pool, new_host.ipaddress, True
@@ -740,10 +754,9 @@ class TestOntapHostListener(OntapMigrationTestBase):
             self.assertEqual(vm_after.state, "Running")
 
         # clean up all group-1 VMs together
-        if self.__class__.group1_vm is not None or self.__class__.group1_vm_iscsi is not None:
+        if self.__class__.group1_vm is not None:
             self.__class__._expunge_account_vms()
             self.__class__.group1_vm = None
-            self.__class__.group1_vm_iscsi = None
 
     # ==================================================================
     # Group 2: 1 host in secondary cluster, remove & add sole host
@@ -980,4 +993,3 @@ class TestOntapHostListener(OntapMigrationTestBase):
         if self.__class__.group3_vm is not None:
             self.__class__._expunge_account_vms()
             self.__class__.group3_vm = None
-            self.__class__.group3_vm_iscsi = None
