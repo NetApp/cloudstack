@@ -112,49 +112,74 @@ public class Link {
 
         ByteBuffer headBuf = ByteBuffer.allocate(4);
 
+        // remaining(), not limit(). A buffer whose position is already at its
+        // limit still has a non-zero limit, and the old accounting treated that
+        // as payload. wrap() then consumed nothing and the packet was dropped.
         int totalLen = 0;
         for (ByteBuffer buffer : buffers) {
-            totalLen += buffer.limit();
+            totalLen += buffer.remaining();
+        }
+        if (totalLen == 0) {
+            LOGGER.warn("Skipping write of an empty packet");
+            return;
         }
 
-        int processedLen = 0;
-        while (processedLen < totalLen) {
+        int consumed = 0;
+        while (consumed < totalLen) {
             headBuf.clear();
             pkgBuf.clear();
+            int remainingBefore = 0;
+            for (ByteBuffer buffer : buffers) {
+                remainingBefore += buffer.remaining();
+            }
             engResult = sslEngine.wrap(buffers, pkgBuf);
             if (engResult.getHandshakeStatus() != HandshakeStatus.FINISHED && engResult.getHandshakeStatus() != HandshakeStatus.NOT_HANDSHAKING &&
                     engResult.getStatus() != SSLEngineResult.Status.OK) {
                 throw new IOException("SSL: SSLEngine return bad result! " + engResult);
             }
 
-            processedLen = 0;
+            int remainingAfter = 0;
             for (ByteBuffer buffer : buffers) {
-                processedLen += buffer.position();
+                remainingAfter += buffer.remaining();
             }
+            int step = remainingBefore - remainingAfter;
+            if (step < 0) {
+                throw new IOException("SSL: wrap increased the unwritten payload");
+            }
+            if (step == 0 && pkgBuf.position() == 0) {
+                throw new IOException("SSL: wrap made no progress, status " + engResult.getStatus());
+            }
+            consumed += step;
 
             int dataRemaining = pkgBuf.position();
             int header = dataRemaining;
-            int headRemaining = 4;
             pkgBuf.flip();
-            if (processedLen < totalLen) {
+            if (consumed < totalLen) {
                 header = header | HEADER_FLAG_FOLLOWING;
             }
             headBuf.putInt(header);
             headBuf.flip();
 
-            while (headRemaining > 0) {
-                if (LOGGER.isTraceEnabled()) {
-                    LOGGER.trace("Writing Header " + headRemaining);
-                }
-                long count = ch.write(headBuf);
-                headRemaining -= count;
+            writeFully(ch, headBuf);
+            writeFully(ch, pkgBuf);
+        }
+    }
+
+    private static void writeFully(SocketChannel ch, ByteBuffer buffer) throws IOException {
+        int spins = 0;
+        while (buffer.hasRemaining()) {
+            int count = ch.write(buffer);
+            if (count < 0) {
+                throw new IOException("Connection closed while writing");
             }
-            while (dataRemaining > 0) {
-                if (LOGGER.isTraceEnabled()) {
-                    LOGGER.trace("Writing Data " + dataRemaining);
+            if (count == 0) {
+                spins++;
+                if (spins > 1000) {
+                    throw new IOException("Socket write made no progress");
                 }
-                long count = ch.write(pkgBuf);
-                dataRemaining -= count;
+                Thread.yield();
+            } else {
+                spins = 0;
             }
         }
     }
@@ -177,6 +202,8 @@ public class Link {
     /* SSL has limitation of 16k, we may need to split packets. 18000 is 16k + some extra SSL informations */
     protected static final int MAX_SIZE_PER_PACKET = 18000;
     protected static final int HEADER_FLAG_FOLLOWING = 0x10000;
+    /** Logged at INFO so the agent file appender, which drops DEBUG, still records large frames. */
+    private static final int INFO_LOG_PACKET_BYTES = 1024;
 
     public byte[] read(SocketChannel ch) throws IOException {
         if (_readHeader) {   // Start of a packet
@@ -184,7 +211,8 @@ public class Link {
                 _readBuffer.limit(4);
             }
 
-            if (ch.read(_readBuffer) == -1) {
+            int headerBytes = ch.read(_readBuffer);
+            if (headerBytes == -1) {
                 throw new IOException("Connection closed with -1 on reading size.");
             }
 
@@ -195,7 +223,10 @@ public class Link {
             _readBuffer.flip();
             int header = _readBuffer.getInt();
             int readSize = (short)header;
-            if (LOGGER.isTraceEnabled()) {
+            boolean following = (header & HEADER_FLAG_FOLLOWING) != 0;
+            if (readSize <= 0 || readSize >= INFO_LOG_PACKET_BYTES || following || readSize > MAX_SIZE_PER_PACKET) {
+                LOGGER.info("Packet header from {} declares {} bytes, following={}", _addr, readSize, following);
+            } else if (LOGGER.isTraceEnabled()) {
                 LOGGER.trace("Packet length is " + readSize);
             }
 
@@ -225,12 +256,16 @@ public class Link {
             _readBuffer.limit(readSize);
         }
 
-        if (ch.read(_readBuffer) == -1) {
+        int bodyBytes = ch.read(_readBuffer);
+        if (bodyBytes == -1) {
             throw new IOException("Connection closed with -1 on read.");
         }
 
         if (_readBuffer.hasRemaining()) {   // We're not done yet.
-            if (LOGGER.isTraceEnabled()) {
+            if (_readBuffer.limit() >= INFO_LOG_PACKET_BYTES) {
+                LOGGER.info("Packet body from {} still missing {} of {} bytes after reading {}",
+                        _addr, _readBuffer.remaining(), _readBuffer.limit(), bodyBytes);
+            } else if (LOGGER.isTraceEnabled()) {
                 LOGGER.trace("Still has " + _readBuffer.remaining());
             }
             return null;
@@ -250,9 +285,11 @@ public class Link {
             engResult = _sslEngine.unwrap(_readBuffer, appBuf);
             if (engResult.getHandshakeStatus() != HandshakeStatus.FINISHED && engResult.getHandshakeStatus() != HandshakeStatus.NOT_HANDSHAKING &&
                     engResult.getStatus() != SSLEngineResult.Status.OK) {
+                LOGGER.warn("SSL unwrap failed from {}: {}", _addr, engResult);
                 throw new IOException("SSL: SSLEngine return bad result! " + engResult);
             }
             if (remaining == _readBuffer.remaining()) {
+                LOGGER.warn("SSL unwrap made no progress from {}, {} bytes still remaining", _addr, remaining);
                 throw new IOException("SSL: Unable to unwrap received data! still remaining " + remaining + "bytes!");
             }
 
@@ -277,11 +314,12 @@ public class Link {
             _plaintextBuffer.flip();
             byte[] result = new byte[_plaintextBuffer.limit()];
             _plaintextBuffer.get(result);
+            if (result.length >= INFO_LOG_PACKET_BYTES) {
+                LOGGER.info("Read packet of length {} from {}", result.length, _addr);
+            }
             return result;
         } else {
-            if (LOGGER.isTraceEnabled()) {
-                LOGGER.trace("Waiting for more packets");
-            }
+            LOGGER.info("Waiting for the following packet from {}, plaintext buffered {}", _addr, _plaintextBuffer.position());
             return null;
         }
     }
@@ -295,19 +333,31 @@ public class Link {
     }
 
     public void send(ByteBuffer[] data, boolean close) throws ClosedChannelException {
-        ByteBuffer[] item = new ByteBuffer[data.length + 1];
         int remaining = 0;
-        for (int i = 0; i < data.length; i++) {
-            remaining += data[i].remaining();
-            item[i + 1] = data[i];
+        for (ByteBuffer buffer : data) {
+            remaining += buffer.remaining();
+        }
+        // Copy now. Queueing the caller's buffers lets a later SSL wrap see
+        // position == limit and drop the payload while still reporting success.
+        // One buffer also avoids a multi-buffer wrap that never emits the tail.
+        byte[] payload = new byte[remaining];
+        int offset = 0;
+        for (ByteBuffer buffer : data) {
+            int length = buffer.remaining();
+            buffer.get(payload, offset, length);
+            offset += length;
         }
 
+        ByteBuffer[] item = new ByteBuffer[2];
         item[0] = ByteBuffer.allocate(4);
         item[0].putInt(remaining);
         item[0].flip();
+        item[1] = ByteBuffer.wrap(payload);
 
-        if (LOGGER.isTraceEnabled()) {
-            LOGGER.trace("Sending packet of length " + remaining);
+        if (remaining >= 4096) {
+            LOGGER.info("Queued packet of length {} for {}", remaining, _addr);
+        } else if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Queued packet of length {} for {}", remaining, _addr);
         }
 
         _writeQueue.add(item);
@@ -332,6 +382,10 @@ public class Link {
         }
     }
 
+    public boolean hasPendingWrites() {
+        return !_writeQueue.isEmpty();
+    }
+
     public boolean write(SocketChannel ch) throws IOException {
         ByteBuffer[] data = null;
         while ((data = _writeQueue.poll()) != null) {
@@ -345,7 +399,24 @@ public class Link {
             ByteBuffer[] raw_data = new ByteBuffer[data.length - 1];
             System.arraycopy(data, 1, raw_data, 0, data.length - 1);
 
-            doWrite(ch, raw_data, _sslEngine);
+            int bytes = 0;
+            for (ByteBuffer buffer : raw_data) {
+                bytes += buffer.remaining();
+            }
+            if (bytes >= INFO_LOG_PACKET_BYTES) {
+                LOGGER.info("Writing packet of length {} to {}", bytes, _addr);
+            } else if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug("Writing packet of length {} to {}", bytes, _addr);
+            }
+            try {
+                doWrite(ch, raw_data, _sslEngine);
+            } catch (IOException e) {
+                LOGGER.warn("Failed to write packet of length {} to {}: {}", bytes, _addr, e.toString(), e);
+                throw e;
+            }
+            if (bytes >= INFO_LOG_PACKET_BYTES) {
+                LOGGER.info("Wrote packet of length {} to {}", bytes, _addr);
+            }
         }
         return false;
     }

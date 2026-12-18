@@ -191,13 +191,20 @@ public abstract class NioConnection implements Callable<Boolean> {
                         } else {
                             closeConnection(sk);
                         }
-                    } else if (sk.isReadable()) {
+                        continue;
+                    }
+                    // A key can be readable and writable together. Servicing only the read
+                    // leaves a queued command unwritten while later small commands go out.
+                    if (sk.isReadable()) {
                         read(sk);
-                    } else if (sk.isWritable()) {
+                    }
+                    if (sk.isValid() && sk.isWritable()) {
                         write(sk);
-                    } else if (sk.isAcceptable()) {
+                    }
+                    if (sk.isValid() && sk.isAcceptable()) {
                         accept(sk);
-                    } else if (sk.isConnectable()) {
+                    }
+                    if (sk.isValid() && sk.isConnectable()) {
                         connect(sk);
                     }
                 }
@@ -326,6 +333,9 @@ public abstract class NioConnection implements Callable<Boolean> {
                 logger.trace("Packet is incomplete. Waiting for more.");
                 return;
             }
+            if (data.length >= 1024) {
+                logger.info("Dispatching packet of length {} from {}", data.length, link.getSocketAddress());
+            }
             final Task task = _factory.create(Task.Type.DATA, link, data);
 
             try {
@@ -354,17 +364,14 @@ public abstract class NioConnection implements Callable<Boolean> {
     }
 
     protected void logDebug(final Exception e, final SelectionKey key, final int loc) {
-        if (logger.isDebugEnabled()) {
-            Socket socket = null;
-            if (key != null) {
-                final SocketChannel ch = (SocketChannel)key.channel();
-                if (ch != null) {
-                    socket = ch.socket();
-                }
+        Socket socket = null;
+        if (key != null) {
+            final SocketChannel ch = (SocketChannel)key.channel();
+            if (ch != null) {
+                socket = ch.socket();
             }
-
-            logger.debug("Location " + loc + ": Socket " + socket + " closed on read.  Probably -1 returned: " + e.getMessage());
         }
+        logger.warn("Location {}: socket {} failed: {}", loc, socket, e.toString(), e);
     }
 
     protected void processTodos() {
@@ -392,7 +399,17 @@ public abstract class NioConnection implements Callable<Boolean> {
                             final Link link = (Link)todo.att;
                             link.setKey(key);
                         }
-                        key.interestOps(todo.ops);
+                        int ops = todo.ops;
+                        // Keep reading while a write is requested. Replacing the
+                        // interest set with OP_WRITE drops inbound traffic and can
+                        // race with the selector thread clearing OP_WRITE.
+                        if ((ops & SelectionKey.OP_WRITE) != 0) {
+                            ops |= key.interestOps() | SelectionKey.OP_READ;
+                        }
+                        if ((ops & (SelectionKey.OP_READ | SelectionKey.OP_ACCEPT | SelectionKey.OP_CONNECT)) == 0) {
+                            logger.warn("Selector interest does not include read, connect, or accept. ops={}", ops);
+                        }
+                        key.interestOps(ops);
                     }
                 } catch (final CancelledKeyException e) {
                     logger.debug("key has been cancelled");
@@ -479,8 +496,15 @@ public abstract class NioConnection implements Callable<Boolean> {
             if (close) {
                 closeConnection(key);
                 link.terminated();
-            } else {
-                key.interestOps(SelectionKey.OP_READ);
+            } else if (key.isValid()) {
+                int ops = SelectionKey.OP_READ;
+                if (link.hasPendingWrites()) {
+                    ops |= SelectionKey.OP_WRITE;
+                }
+                if ((ops & SelectionKey.OP_READ) == 0) {
+                    logger.warn("Write left the selector without OP_READ for {}", link.getSocketAddress());
+                }
+                key.interestOps(ops);
             }
         } catch (final Exception e) {
             logDebug(e, key, 3);

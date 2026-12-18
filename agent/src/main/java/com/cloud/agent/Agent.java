@@ -724,12 +724,34 @@ public class Agent implements HandlerFactory, IAgentControl, AgentStatusUpdater 
                 startup.getHostId(), startup.getHostUuid(), startup.getHostName());
     }
 
+    /**
+     * Names only. Command text can contain router credentials, so a large or multi-command request is logged by class name.
+     */
+    private void logLargeRequest(final Request request, final Command[] cmds) {
+        boolean logRequest = cmds.length > 1;
+        final StringBuilder commandNames = new StringBuilder();
+        for (final Command command : cmds) {
+            final String name = command == null ? "null" : command.getClass().getSimpleName();
+            if (commandNames.length() > 0) {
+                commandNames.append(',');
+            }
+            commandNames.append(name);
+            if ("StartCommand".equals(name)) {
+                logRequest = true;
+            }
+        }
+        if (logRequest) {
+            logger.info("Processing request seq {} commands {}", request.getSequence(), commandNames);
+        }
+    }
+
     protected void processRequest(final Request request, final Link link) {
         boolean requestLogged = false;
         Response response = null;
         try {
             final Command[] cmds = request.getCommands();
             final Answer[] answers = new Answer[cmds.length];
+            logLargeRequest(request, cmds);
 
             for (int i = 0; i < cmds.length; i++) {
                 final Command cmd = cmds[i];
@@ -1316,7 +1338,11 @@ public class Agent implements HandlerFactory, IAgentControl, AgentStatusUpdater 
             } else if (task.getType() == Task.Type.DATA) {
                 Request request;
                 try {
-                    request = Request.parse(task.getData());
+                    final byte[] payload = task.getData();
+                    if (payload != null && payload.length >= 1024) {
+                        logger.info("Parsing inbound packet of length {}", payload.length);
+                    }
+                    request = Request.parse(payload);
                     if (request instanceof Response) {
                         //It's for pinganswer etc, should be processed immediately.
                         processResponse((Response)request, task.getLink());
