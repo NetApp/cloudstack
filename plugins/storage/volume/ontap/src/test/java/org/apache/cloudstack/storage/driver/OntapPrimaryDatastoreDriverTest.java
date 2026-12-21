@@ -69,11 +69,14 @@ import org.apache.cloudstack.storage.service.model.CloudStackVolume;
 import org.apache.cloudstack.storage.service.model.ProtocolType;
 import org.apache.cloudstack.storage.to.VolumeObjectTO;
 import org.apache.cloudstack.storage.utils.OntapStorageConstants;
+import org.apache.cloudstack.storage.utils.PoolAccessLockTestSupport;
 import org.apache.cloudstack.storage.utils.OntapStorageUtils;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -105,6 +108,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -215,8 +219,16 @@ class OntapPrimaryDatastoreDriverTest {
 
     private Map<String, String> storagePoolDetails;
 
+    private PoolAccessLockTestSupport poolLock;
+
+    @AfterEach
+    void closePoolLock() {
+        poolLock.close();
+    }
+
     @BeforeEach
     void setUp() throws Exception {
+        poolLock = PoolAccessLockTestSupport.open();
         storagePoolDetails = new HashMap<>();
         storagePoolDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.ISCSI.name());
         storagePoolDetails.put(OntapStorageConstants.SVM_NAME, "svm1");
@@ -4779,6 +4791,186 @@ class OntapPrimaryDatastoreDriverTest {
             verify(storageManager).connectHostToSharedPool(host, POOL_ID);
         }
 
+        // ------------------------------------------ host access leases (CSTACKEX-401)
+
+        private static final long OTHER_VOLUME_ID = 99L;
+        private static final long REMOTE_HOST_ID = 7L;
+        private static final String LEASE = POOL_ID + ":" + REMOTE_HOST_ID;
+
+        /** The host is in cluster 2 and the pool is cluster-scoped in cluster 1. */
+        private void givenRemoteHost() {
+            when(host.getId()).thenReturn(REMOTE_HOST_ID);
+            when(host.getClusterId()).thenReturn(2L);
+            when(volumeVO.getState()).thenReturn(Volume.State.Migrating);
+        }
+
+        private VolumeDetailVO ownLease() {
+            return new VolumeDetailVO(VOLUME_ID, OntapStorageConstants.HOST_ACCESS_LEASE, LEASE, false);
+        }
+
+        /** Another volume holds a lease for the same pool and host, and its volume is in the given state. */
+        private void givenOtherLease(Volume.State otherState) {
+            VolumeDetailVO other = new VolumeDetailVO(OTHER_VOLUME_ID, OntapStorageConstants.HOST_ACCESS_LEASE, LEASE, false);
+            VolumeVO otherVolume = mock(VolumeVO.class);
+            when(otherVolume.getState()).thenReturn(otherState);
+            when(volumeDao.findById(OTHER_VOLUME_ID)).thenReturn(otherVolume);
+            when(volumeDetailsDao.findDetails(OntapStorageConstants.HOST_ACCESS_LEASE, LEASE, null))
+                    .thenReturn(new java.util.ArrayList<>(List.of(other)));
+        }
+
+        private void givenOwnLeaseHeld() {
+            when(volumeDetailsDao.findDetails(VOLUME_ID, OntapStorageConstants.HOST_ACCESS_LEASE))
+                    .thenReturn(new java.util.ArrayList<>(List.of(ownLease())));
+        }
+
+        private AccessGroup.HostRuleAction lastRuleAction() {
+            ArgumentCaptor<AccessGroup> captor = ArgumentCaptor.forClass(AccessGroup.class);
+            verify(nasStrategy, atLeast(1)).updateAccessGroup(captor.capture());
+            return captor.getValue().getHostRuleAction();
+        }
+
+        @Test
+        void grantAccess_nfs_takesLeaseBeforeRuleAndConnect_whenHostIsOutsidePoolCluster() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+
+            assertTrue(withStrategy(nasStrategy, () -> driver.grantAccess(volumeInfo, host, dataStore)));
+
+            InOrder order = inOrder(volumeDetailsDao, nasStrategy, storageManager);
+            order.verify(volumeDetailsDao).persist(argThat((VolumeDetailVO d) -> d != null
+                    && OntapStorageConstants.HOST_ACCESS_LEASE.equals(d.getName())
+                    && LEASE.equals(d.getValue()) && d.getResourceId() == VOLUME_ID));
+            order.verify(nasStrategy).updateAccessGroup(any(AccessGroup.class));
+            order.verify(storageManager).connectHostToSharedPool(host, POOL_ID);
+            assertEquals(AccessGroup.HostRuleAction.ADD, lastRuleAction());
+        }
+
+        @Test
+        void grantAccess_nfs_writesNoLease_whenHostIsInThePoolCluster() throws Exception {
+            givenNfsPool();
+            when(volumeVO.getState()).thenReturn(Volume.State.Migrating);
+
+            assertTrue(withStrategy(nasStrategy, () -> driver.grantAccess(volumeInfo, host, dataStore)));
+
+            verify(volumeDetailsDao, never()).persist(any(VolumeDetailVO.class));
+            verify(nasStrategy).updateAccessGroup(any(AccessGroup.class));
+        }
+
+        @Test
+        void grantAccess_nfs_writesNoLease_whenPoolIsZoneScoped() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            when(storagePool.getScope()).thenReturn(ScopeType.ZONE);
+            when(storagePool.getClusterId()).thenReturn(null);
+
+            assertTrue(withStrategy(nasStrategy, () -> driver.grantAccess(volumeInfo, host, dataStore)));
+
+            verify(volumeDetailsDao, never()).persist(any(VolumeDetailVO.class));
+        }
+
+        @Test
+        void grantAccess_nfs_rollsTheLeaseBack_whenTheHostCannotConnect() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            givenOwnLeaseHeld();
+            when(storageManager.connectHostToSharedPool(eq(host), eq(POOL_ID))).thenReturn(false);
+
+            assertThrows(CloudRuntimeException.class,
+                    () -> withStrategy(nasStrategy, () -> driver.grantAccess(volumeInfo, host, dataStore)));
+
+            verify(volumeDetailsDao).remove(anyLong());
+            assertEquals(AccessGroup.HostRuleAction.REMOVE, lastRuleAction());
+        }
+
+        @Test
+        void revokeAccess_nfs_keepsTheRuleAndConnection_whileAnotherVolumeHoldsALease() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            givenOwnLeaseHeld();
+            givenOtherLease(Volume.State.Migrating);
+
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+
+            verify(volumeDetailsDao).remove(anyLong());
+            verify(nasStrategy, never()).updateAccessGroup(any(AccessGroup.class));
+            verify(storageManager, never()).disconnectHostFromSharedPool(any(), any());
+        }
+
+        @Test
+        void revokeAccess_nfs_removesTheRuleWithoutDisconnecting_whenTheLastLeaseIsReleased() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            givenOwnLeaseHeld();
+
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+
+            assertEquals(AccessGroup.HostRuleAction.REMOVE, lastRuleAction());
+            verify(storageManager, never()).disconnectHostFromSharedPool(any(), any());
+        }
+
+        @Test
+        void revokeAccess_nfs_ignoresAndDeletesALeaseOfAnExpungedVolume() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            givenOwnLeaseHeld();
+            givenOtherLease(Volume.State.Expunged);
+
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+
+            // one remove for our own lease, one for the stale one
+            verify(volumeDetailsDao, times(2)).remove(anyLong());
+            assertEquals(AccessGroup.HostRuleAction.REMOVE, lastRuleAction());
+        }
+
+        @Test
+        void revokeAccess_nfs_secondRevokeOfTheSameVolumeDoesNotDisturbAnotherLease() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            // this volume holds no lease any more (first revoke released it), another volume still does
+            givenOtherLease(Volume.State.Migrating);
+
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+
+            verify(nasStrategy, never()).updateAccessGroup(any(AccessGroup.class));
+            verify(storageManager, never()).disconnectHostFromSharedPool(any(), any());
+        }
+
+        @Test
+        void revokeAccess_nfs_removesTheRuleButDoesNotDisconnect_whenTheVolumeHeldNoLease() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+
+            assertEquals(AccessGroup.HostRuleAction.REMOVE, lastRuleAction());
+            verify(storageManager, never()).disconnectHostFromSharedPool(any(), any());
+        }
+
+        @Test
+        void revokeAccess_nfs_changesNothing_whenHostIsInThePoolCluster() throws Exception {
+            givenNfsPool();
+            when(volumeVO.getState()).thenReturn(Volume.State.Migrating);
+
+            withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore));
+
+            verify(nasStrategy, never()).updateAccessGroup(any(AccessGroup.class));
+            verify(storageManager, never()).disconnectHostFromSharedPool(any(), any());
+        }
+
+        @Test
+        void revokeAccess_failsWhenThePoolLockTimesOut() throws Exception {
+            givenNfsPool();
+            givenRemoteHost();
+            poolLock.refuseLocks();
+
+            CloudRuntimeException ex = assertThrows(CloudRuntimeException.class,
+                    () -> withStrategy(nasStrategy, () -> driver.revokeAccess(volumeInfo, host, dataStore)));
+
+            assertTrue(ex.getMessage().contains("Timed out"), ex.getMessage());
+            verify(nasStrategy, never()).updateAccessGroup(any(AccessGroup.class));
+        }
+
         // ------------------------------------------------- revokeAccess: negative
 
         @Test
@@ -5859,6 +6051,95 @@ class OntapPrimaryDatastoreDriverTest {
             assertFalse(result.isSuccess());
             assertTrue(result.getResult().contains("was not found"), result.getResult());
             verify(strategy).deleteCloudStackVolume(copied);
+        }
+
+        // ---------------------------------------------------------------- NFS file copy
+
+        private void useNfsPools() {
+            srcDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
+            destDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
+            when(srcPool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+            when(destPool.getPoolType()).thenReturn(Storage.StoragePoolType.NetworkFilesystem);
+        }
+
+        private CloudStackVolume copiedFile(String path) {
+            FileInfo file = new FileInfo();
+            file.setPath(path);
+            CloudStackVolume copied = new CloudStackVolume();
+            copied.setFile(file);
+            copied.setFlexVolumeUuid("dest-flexvol-uuid");
+            return copied;
+        }
+
+        @Test
+        void canCopyAcceptsMigratingKvmVolumeBetweenCompatibleNfsPools() {
+            useNfsPools();
+
+            assertTrue(driver.canCopy(src, dest));
+        }
+
+        @Test
+        void canCopyRejectsNfsPoolsOnDifferentSvmOrWithMismatchedProtocol() {
+            useNfsPools();
+            destDetails.put(OntapStorageConstants.SVM_UUID, "different-svm");
+            assertFalse(driver.canCopy(src, dest));
+
+            destDetails.put(OntapStorageConstants.SVM_UUID, "svm-uuid-1");
+            destDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.ISCSI.name());
+            assertFalse(driver.canCopy(src, dest));
+
+            destDetails.put(OntapStorageConstants.PROTOCOL, ProtocolType.NFS3.name());
+            srcDetails.remove(OntapStorageConstants.PROTOCOL);
+            assertFalse(driver.canCopy(src, dest));
+        }
+
+        @Test
+        void canCopyRejectsNfsVolumeThatIsNotMigrating() {
+            useNfsPools();
+            when(src.getState()).thenReturn(Volume.State.Ready);
+
+            assertFalse(driver.canCopy(src, dest));
+        }
+
+        @Test
+        void copyAsyncPersistsCopiedNfsFileAndReportsSuccess() {
+            useNfsPools();
+            whenCopied(copiedFile("dest-volume-uuid"));
+
+            CopyCommandResult result = copyAndCaptureResult();
+
+            assertTrue(result.isSuccess());
+            VolumeObjectTO copiedTO = (VolumeObjectTO) ((CopyCmdAnswer) result.getAnswer()).getNewData();
+            assertEquals("dest-volume-uuid", copiedTO.getPath());
+            assertEquals(Storage.ImageFormat.QCOW2, copiedTO.getFormat());
+            verify(destVolumeVO).setPoolId(DEST_POOL_ID);
+            verify(destVolumeVO).setPoolType(Storage.StoragePoolType.NetworkFilesystem);
+            verify(destVolumeVO).setFormat(Storage.ImageFormat.QCOW2);
+            verify(destVolumeVO).setPath("dest-volume-uuid");
+            verify(destVolumeVO, never()).setFolder(any());
+            verify(volumeDetailsDao, never()).addDetail(anyLong(), anyString(), anyString(), anyBoolean());
+            verify(volumeDao).update(DEST_VOLUME_ID, destVolumeVO);
+            verify(spied).applyQosPolicyToVolume(dest);
+        }
+
+        @Test
+        void copyAsyncRemovesCopiedNfsFileOnTheArrayWhenPersistingFails() {
+            useNfsPools();
+            UnifiedNASStrategy nasStrategy = mock(UnifiedNASStrategy.class);
+            when(nasStrategy.copyCloudStackVolume(eq(src), eq(dest), eq(destPool), eq(destDetails), anyInt()))
+                    .thenReturn(copiedFile("dest-volume-uuid"));
+            when(volumeDao.findById(DEST_VOLUME_ID)).thenReturn(null);
+
+            try (MockedStatic<OntapStorageUtils> utils = mockStatic(OntapStorageUtils.class, CALLS_REAL_METHODS)) {
+                utils.when(() -> OntapStorageUtils.getStrategyByStoragePoolDetails(any())).thenReturn(nasStrategy);
+                spied.copyAsync(src, dest, null, callback);
+            }
+
+            ArgumentCaptor<CopyCommandResult> captor = ArgumentCaptor.forClass(CopyCommandResult.class);
+            verify(callback).complete(captor.capture());
+            assertFalse(captor.getValue().isSuccess());
+            verify(nasStrategy).deleteFileByPath("dest-flexvol-uuid", "dest-volume-uuid");
+            verify(nasStrategy, never()).deleteCloudStackVolume(any(CloudStackVolume.class));
         }
 
         @Test
