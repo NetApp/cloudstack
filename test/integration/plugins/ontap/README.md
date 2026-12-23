@@ -49,7 +49,7 @@ test/integration/plugins/ontap/
 │   └── template_cache_*.py       # Template-cache setup, assertions and negative workflow
 ├── setup_env.sh                  # venv: Marvin plus requirements.txt
 ├── requirements.txt              # setuptools, pyvmomi, paramiko pins
-├── TEST_CASES.md                 # Full test case reference table (290 tests)
+├── TEST_CASES.md                 # Full test case reference table (308 tests)
 ├── README.md                     # This file
 │
 ├── helpers/
@@ -335,7 +335,7 @@ def test_05_enable_storage_pool(self):
     self.assertIsNotNone(self.__class__.pool, "Pool absent — test_03 must pass first")
 ```
 
-Isolated negative tests own everything they create, so they carry no such guard. In the pool lifecycle suites the two create-rejection negatives are numbered `test_01` (no aggregate space) and `test_02` (invalid capacitybytes) so that a bad create fails within a minute rather than after the full workflow.
+Isolated negative tests own everything they create, so they carry no such guard. In the pool lifecycle suites the create-rejection negatives are numbered `test_01` through `test_08`, starting with `test_01` (no aggregate space) and `test_02` (invalid capacitybytes), so that a bad create fails within a minute rather than after the full workflow.
 
 **Creating a storage pool — always use indexed `details[N].key` syntax**
 
@@ -409,7 +409,7 @@ another ONTAP pool is present.
 
 | Suite | File | Tests | What it covers |
 | ------- | ------ | ------- | --------------- |
-| NFS3 Pool Lifecycle | `nfs3/pool/test_pool_lifecycle.py` | 21 | Create rejects for aggregate space, invalid capacitybytes, and a duplicate FlexVol name; grow to 300 TiB, reject grow past 300 TiB, safe shrink, disable, resize while disabled, enable, maintenance, grow and shrink in maintenance, delete, then re-create with a volume, reject shrink below used capacity, deploy a VM and attach the volume, cleanup, plus empty-pool deletion with a pre-deleted FlexVol or export policy |
+| NFS3 Pool Lifecycle | `nfs3/pool/test_pool_lifecycle.py` | 27 | Create rejects for aggregate space, invalid capacitybytes, `managed=false`, non-KVM cluster, invalid and empty URL detail keys, invalid protocol, invalid `capacityiops` (0 and negative), and a duplicate FlexVol name; grow to 300 TiB, reject grow past 300 TiB, safe shrink, disable, resize while disabled, enable, maintenance, grow and shrink in maintenance, delete, then re-create with a volume, reject shrink below used capacity, deploy a VM and attach the volume, cleanup, plus empty-pool deletion with a pre-deleted FlexVol or export policy |
 | NFS3 Pool with Volumes | `nfs3/pool/test_pool_with_volumes.py` | 12 | Lifecycle with a live volume, deletion with a pre-deleted FlexVol or export policy, and host cases for an inactive libvirt pool, a read-only NFS mount, and a deleted mount point |
 | NFS3 Zone-Scoped Pool | `nfs3/pool/test_zone_scoped_pool.py` | 6 | Zone-scoped pool create, grow and shrink with CloudStack/ONTAP/KVM verification, disable, enable, and delete, plus a pool created with capacity IOPS |
 | NFS3 Volume Lifecycle | `nfs3/volume/test_volume_lifecycle.py` | 5 | Volume is metadata-only; FlexVol unchanged on delete |
@@ -418,7 +418,7 @@ another ONTAP pool is present.
 | NFS3 Snapshot to Volume | `nfs3/volume/test_snapshot_to_volume.py` | 23 | Own VM setup, then volumes created from ROOT and DATA snapshots: attach, move between VMs, independence from the source, larger offering, rejects (offering, missing snapshot, disabled or second pool, missing metadata), delete-during-create |
 | NFS3 Snapshot to Template | `nfs3/template/test_snapshot_to_template.py` | 17 | Own setup (pool, data volume, VM) then templates created from ROOT and DATA snapshots: deploy and chain them, expunged source, attributes, rejects |
 | NFS3 Template Cache Negative | `nfs3/template/test_template_cache_negative.py` | 3 | Tag mismatch; undersized pool; out-of-band cache delete |
-| iSCSI Pool Lifecycle | `iscsi/pool/test_pool_lifecycle.py` | 21 | Create rejects for aggregate space, invalid capacitybytes, and a duplicate FlexVol name; grow to 300 TiB, reject grow past 300 TiB, safe shrink, disable, resize while disabled, enable, maintenance, grow and shrink in maintenance, delete + igroups, then re-create with a volume (LUN), reject shrink below used capacity, deploy a VM and attach the volume, cleanup, plus empty-pool deletion with a pre-deleted FlexVol or igroups |
+| iSCSI Pool Lifecycle | `iscsi/pool/test_pool_lifecycle.py` | 33 | Create rejects for aggregate space, invalid capacitybytes, `managed=false`, non-KVM cluster, invalid and empty URL detail keys, invalid protocol, invalid `capacityiops` (0 and negative), and a duplicate FlexVol name; grow to 300 TiB, reject grow past 300 TiB, safe shrink, disable, resize while disabled, enable, maintenance, grow and shrink in maintenance, igroup handling on the shared pool (VM start recreates a deleted igroup, leaves an empty or wrong-IQN igroup alone, keeps an extra initiator, and detaches after host IQN removal or out-of-band igroup delete), delete + igroups, then re-create with a volume (LUN), reject shrink below used capacity, deploy a VM and attach the volume, cleanup, plus empty-pool deletion with a pre-deleted FlexVol or igroups |
 | iSCSI Pool with Volumes | `iscsi/pool/test_pool_with_volumes.py` | 13 | Lifecycle with a live LUN, deletion with a pre-deleted FlexVol or igroups, maintenance with pre-deleted LUN maps, and host cases for a logged-out iSCSI session, an existing session during volume delete, and a replaced by-path symlink |
 | iSCSI Zone-Scoped Pool | `iscsi/pool/test_zone_scoped_pool.py` | 6 | Zone-scoped pool create, grow and shrink with CloudStack/ONTAP verification, disable, enable, and delete, plus a pool created with capacity IOPS |
 | iSCSI Volume Lifecycle | `iscsi/volume/test_volume_lifecycle.py` | 5 | LUN created per CS volume; LUN removed on delete |
