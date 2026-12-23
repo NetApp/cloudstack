@@ -55,6 +55,43 @@ from helpers.template_cache_base import (
 logger = logging.getLogger("TemplateCacheNegativeWorkflow")
 
 
+def stale_negative_pool_prefixes(protocol, pool_name_prefix=None):
+    """Return pool name prefixes owned by *protocol* only.
+
+    Under concurrent iSCSI || NFS3 execution, negative-suite cleanup must never
+    sweep pools belonging to the sibling protocol lane.
+    """
+    proto = (protocol or "").upper()
+    candidates = []
+    if pool_name_prefix:
+        candidates.append(pool_name_prefix)
+    if proto == "ISCSI":
+        candidates.append("OntapIscsiTmplNeg")
+    elif proto == "NFS3":
+        candidates.extend(["OntapNfs3TmplNeg", "OntapNfsTmplNeg"])
+    return tuple(dict.fromkeys(candidates))
+
+
+def is_same_protocol_stale_template_cache_network(
+    network_name, protocol_cfg_key, current_network_id=None, network_id=None
+):
+    """Return True if *network_name* is a leftover template-cache network for *protocol_cfg_key*.
+
+    Matches protocol-scoped ``ontap-<proto>-tmpl-cache-net-*`` networks as well
+    as legacy un-namespaced ``ontap-tmpl-cache-net-*`` networks, while never
+    matching a sibling protocol's ``ontap-<other>-tmpl-cache-net-*`` network.
+    """
+    if current_network_id and network_id and str(network_id) == str(current_network_id):
+        return False
+    name = network_name or ""
+    proto_key = (protocol_cfg_key or "").lower()
+    if proto_key and name.startswith("ontap-%s-tmpl-cache-net-" % proto_key):
+        return True
+    if name.startswith("ontap-tmpl-cache-net-"):
+        return True
+    return False
+
+
 class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
     """
     Independent negative boundary tests.
@@ -90,11 +127,8 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
         cmd = listStoragePoolsAPI.listStoragePoolsCmd()
         cmd.zoneid = cls.zone.id
         pools = cls.apiClient.listStoragePools(cmd) or []
-        prefixes = (
-            cls.POOL_NAME_PREFIX,
-            "OntapIscsiTmplNeg",
-            "OntapNfs3TmplNeg",
-            "OntapTmplCacheNeg",
+        prefixes = stale_negative_pool_prefixes(
+            cls.PROTOCOL, cls.POOL_NAME_PREFIX
         )
         for pool in pools:
             name = getattr(pool, "name", "") or ""
@@ -133,11 +167,15 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
         networks = cls.apiClient.listNetworks(net_cmd) or []
         for net in networks:
             name = getattr(net, "name", "") or ""
-            # Match names from positive/negative suite network create
-            # (ontap-tmpl-cache-net-*).
-            if "tmpl-cache-net" not in name:
-                continue
-            if cls.network_id and str(net.id) == str(cls.network_id):
+            # Match only same-protocol (or legacy un-namespaced) networks so
+            # concurrent iSCSI || NFS3 runs never destroy the sibling lane's
+            # live guest network, VR, or VMs.
+            if not is_same_protocol_stale_template_cache_network(
+                name,
+                cls.PROTOCOL_CFG_KEY,
+                current_network_id=cls.network_id,
+                network_id=getattr(net, "id", None),
+            ):
                 continue
 
             logger.info(
@@ -456,7 +494,9 @@ class OntapTemplateCacheNegativeWorkflow(OntapTemplateCacheBase):
         pool = None
         so = None
         vm = None
-        mismatch_tag = "ontap-tmpl-cache-mismatch-%d" % random.randint(0, 99999)
+        mismatch_tag = "ontap-%s-tmpl-cache-mismatch-%d" % (
+            self.PROTOCOL_CFG_KEY, random.randint(0, 99999)
+        )
         try:
             pool = self._create_pool_with(tags=self.storage_tags)
             pool_db_id = tcu.get_db_id(

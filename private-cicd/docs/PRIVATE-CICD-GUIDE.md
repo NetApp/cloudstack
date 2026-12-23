@@ -578,7 +578,7 @@ Every run reports the coverage of the ONTAP storage plugin
 | Source | How it is produced |
 | --- | --- |
 | Unit tests | `mvn-full.sh` passes `-Dontap.coverage=true`, which activates the `ontap-coverage` profile in the plugin's `pom.xml`. The same Maven build that runs the tests writes `target/site/jacoco/jacoco.xml`. `mvn-full.sh` copies it to `presubmit-results/unit-tests/coverage/unit/`. |
-| Functional (Marvin) tests | `run-phase2-remote.sh` fetches the JaCoCo agent and command line (`fetch-jacoco.sh`, version 0.8.11) and ships them to the VM. `configure-cloudstack-vm.sh` adds `-javaagent:...,output=tcpserver,address=127.0.0.1,port=36320` to the management server `JAVA_OPTS` before its first start. `marvin-run.sh` dumps and resets the data after the iSCSI suites and again after the NFS3 suites into `phase2/coverage/*.exec`. |
+| Functional (Marvin) tests | `run-phase2-remote.sh` fetches the JaCoCo agent and command line (`fetch-jacoco.sh`, version 0.8.11) and ships them to the VM. `configure-cloudstack-vm.sh` adds `-javaagent:...,output=tcpserver,address=127.0.0.1,port=36320` to the management server `JAVA_OPTS` before its first start. `marvin-run.sh` dumps and resets the data into `phase2/coverage/*.exec` after the concurrent iSCSI + NFS3 protocol runs complete (or after each protocol when `PARALLEL_PROTOCOLS=false`). |
 | Summary | `coverage-report.sh` merges the dumps and builds a report from the plugin jar inside the deployed management package, so the report matches the code that ran. `ontap-coverage.py` then writes `coverage/summary.{json,md,html}`. |
 
 Notes:
@@ -835,12 +835,10 @@ The plugin is shaded into the management uber-JAR; no standalone ONTAP JAR is ex
 
 Marvin comes from Stage 1 and is installed into an isolated environment. Tests use `nose_compat.py`.
 
-1. `run_tests.sh setup_zone`
-2. `run_tests.sh iscsi`
-3. `run_tests.sh nfs3`
+1. `run_tests.sh setup_zone` (sequential prerequisite)
+2. `run_tests.sh iscsi` and `run_tests.sh nfs3` **concurrently** (`PARALLEL_PROTOCOLS=true` by default; set `PARALLEL_PROTOCOLS=false` to run sequentially)
 
-Zone failure prevents protocols. NFS3 is still attempted after iSCSI failure, then combined result fails. Suites are
-sequential because they share one KVM host. `cleanup_zone` is intentionally absent.
+Zone failure prevents protocols. In concurrent mode both protocol lanes always run to completion even if one fails, and the combined result fails if either lane exited non-zero. Suites *within* each protocol lane remain sequential because iSCSI suites share per-host/SVM SAN igroups and sequential class state. `cleanup_zone` is intentionally absent.
 
 See [`test/integration/plugins/ontap/README.md`](../../test/integration/plugins/ontap/README.md) for suite semantics.
 
