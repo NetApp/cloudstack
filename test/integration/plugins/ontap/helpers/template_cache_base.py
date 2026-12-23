@@ -87,8 +87,12 @@ def tagged_compute_offering_data(tags, name_prefix="OntapTmplCacheSO"):
     }
 
 
-def find_ready_kvm_template(api_client, zone_id):
-    """Return the first ready, non-SYSTEM KVM template in the zone, or None."""
+def find_ready_kvm_template(api_client, zone_id, template_name=None):
+    """Return the first ready, non-SYSTEM KVM template in the zone, or None.
+
+    If *template_name* is given, prefer a template whose name matches exactly;
+    fall back to the first ready template if none matches.
+    """
     tpl_cmd = listTemplatesAPI.listTemplatesCmd()
     tpl_cmd.templatefilter = "all"
     tpl_cmd.listall = True
@@ -100,6 +104,10 @@ def find_ready_kvm_template(api_client, zone_id):
         and getattr(t, "isready", False)
         and getattr(t, "templatetype", "").upper() != "SYSTEM"
     ]
+    if template_name:
+        named = [t for t in kvm_ready if t.name == template_name]
+        if named:
+            return named[0]
     return kvm_ready[0] if kvm_ready else None
 
 
