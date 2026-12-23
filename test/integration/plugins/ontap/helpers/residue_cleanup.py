@@ -228,7 +228,7 @@ def sweep_host(run, host, known_pool_uuids, known_instance_names,
                 run(host,
                     "virsh pool-destroy %(n)s >/dev/null 2>&1; "
                     "virsh pool-undefine %(n)s >/dev/null 2>&1; "
-                    "umount /mnt/%(n)s >/dev/null 2>&1; "
+                    "timeout 30 umount -f -l /mnt/%(n)s >/dev/null 2>&1; "
                     "rmdir /mnt/%(n)s >/dev/null 2>&1; true" % {"n": name})
                 report["pools"].append(name)
             except Exception as exc:
@@ -246,7 +246,9 @@ def sweep_host(run, host, known_pool_uuids, known_instance_names,
         uuid = mount.rsplit("/", 1)[-1]
         if UUID_RE.match(uuid) and uuid.lower() not in known_pools:
             try:
-                run(host, "umount %(m)s >/dev/null 2>&1; "
+                # A stale NFS mount (its ONTAP export is gone) blocks a plain
+                # umount for minutes. Detach it lazily so cleanup stays fast.
+                run(host, "timeout 30 umount -f -l %(m)s >/dev/null 2>&1; "
                           "rmdir %(m)s >/dev/null 2>&1; true" % {"m": mount})
                 report["mounts"].append(mount)
             except Exception as exc:
