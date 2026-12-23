@@ -128,6 +128,12 @@ public class OntapStorageConstants {
     public static final String LUN_DOT_UUID = "lun.uuid";
     /** Volume detail set on an offline migration destination while the strategy holds host access to it. */
     public static final String MIGRATION_DESTINATION = "ontap.migration.destination";
+    /** Volume detail marking that a migration of this volume needs a host in the pool's export policy. Value is poolId:hostId. */
+    public static final String HOST_ACCESS_LEASE = "ontap.host.access.lease";
+    /** Prefix of the per-pool lock name. The pool id follows. */
+    public static final String POOL_ACCESS_LOCK_PREFIX = "ontap.pool.access.";
+    /** Longest wait for the per-pool lock. */
+    public static final int POOL_ACCESS_LOCK_TIMEOUT_SECONDS = 60;
     public static final String LUN_DOT_SERIAL_NUMBER = "lun.serial_number";
     public static final String QOS_POLICY_UUID = "qosPolicyUuid";
     public static final String IS_AFF = "isAFF";
@@ -166,6 +172,8 @@ public class OntapStorageConstants {
     public static final int ONTAP_CG_JOB_POLL_INTERVAL_MS = 2000;
     public static final int ONTAP_CG_SNAPSHOT_RESOLVE_MAX_RETRIES = 30;
     public static final int ONTAP_CG_SNAPSHOT_RESOLVE_POLL_INTERVAL_MS = 1000;
+    /** Poll interval for the file copy job. The retry count comes from the offline migration timeout. */
+    public static final int ONTAP_FILE_COPY_JOB_POLL_INTERVAL_MS = 2000;
     public static final int ONTAP_SFSR_JOB_MAX_RETRIES = 60;
     public static final int ONTAP_SFSR_JOB_POLL_INTERVAL_MS = 2000;
     public static final int ONTAP_SNAPSHOT_DELETE_JOB_MAX_RETRIES = 30;

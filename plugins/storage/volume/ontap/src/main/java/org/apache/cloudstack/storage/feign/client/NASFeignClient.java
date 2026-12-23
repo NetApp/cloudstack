@@ -22,6 +22,7 @@ package org.apache.cloudstack.storage.feign.client;
 import feign.QueryMap;
 import org.apache.cloudstack.storage.feign.model.ExportPolicy;
 import org.apache.cloudstack.storage.feign.model.FileCloneRequest;
+import org.apache.cloudstack.storage.feign.model.FileCopyRequest;
 import org.apache.cloudstack.storage.feign.model.FileInfo;
 import org.apache.cloudstack.storage.feign.model.response.JobResponse;
 import org.apache.cloudstack.storage.feign.model.response.OntapResponse;
@@ -68,6 +69,11 @@ public interface NASFeignClient {
     @RequestLine("POST /api/storage/file/clone")
     @Headers({"Authorization: {authHeader}", "Content-Type: application/json"})
     JobResponse cloneFile(@Param("authHeader") String authHeader, FileCloneRequest request);
+
+    /** Makes a full copy of a file. The source and destination can be in different FlexVolumes. Returns a job. */
+    @RequestLine("POST /api/storage/file/copy")
+    @Headers({"Authorization: {authHeader}", "Content-Type: application/json"})
+    JobResponse copyFile(@Param("authHeader") String authHeader, FileCopyRequest request);
 
     // Export Policy Operations
     @RequestLine("POST /api/protocols/nfs/export-policies")

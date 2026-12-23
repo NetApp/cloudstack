@@ -18,6 +18,7 @@
  */
 package org.apache.cloudstack.storage.driver;
 
+import org.apache.cloudstack.storage.utils.OntapHostAccessLeases;
 import org.apache.cloudstack.storage.utils.OntapStorageConstants;
 import com.cloud.agent.api.Answer;
 import com.cloud.agent.api.to.DataObjectType;
@@ -1138,7 +1139,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             }
             return;
         }
-        if (!isCompatibleIscsiOfflineCopy(srcData, destData)) {
+        if (!isCompatibleOfflineVolumeCopy(srcData, destData)) {
             throw new UnsupportedOperationException("Copy from " + describeForCopy(srcData) + " to "
                     + describeForCopy(destData) + " is not supported for ONTAP primary storage.");
         }
@@ -1157,8 +1158,8 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
                     destDetails, StorageManager.KvmStorageOfflineMigrationWait.value());
 
             String copiedPath = persistCopiedVolume(destVolumeInfo, destStoragePool, copiedVolume);
-            // Same-SVM iSCSI copy.source creates the LUN without a QoS policy. The destination
-            // volume object can report no IOPS even when the row (or the source volume) has them.
+            // The copied LUN or file carries no QoS policy. The destination volume object can report
+            // no IOPS even when the row (or the source volume) has them.
             copyQosIopsFromSourceWhenDestinationHasNone(srcVolumeInfo, destVolumeInfo);
             applyQosPolicyToVolume(destVolumeInfo);
             copiedVolumeTO = (VolumeObjectTO)destVolumeInfo.getTO();
@@ -1168,7 +1169,13 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             errMsg = e.getMessage() != null ? e.getMessage() : e.toString();
             if (storageStrategy != null && copiedVolume != null) {
                 try {
-                    storageStrategy.deleteCloudStackVolume(copiedVolume);
+                    if (copiedVolume.getFile() != null && storageStrategy instanceof UnifiedNASStrategy) {
+                        // NFS copy runs on the array, so remove the file there instead of through a KVM host.
+                        ((UnifiedNASStrategy) storageStrategy).deleteFileByPath(copiedVolume.getFlexVolumeUuid(),
+                                copiedVolume.getFile().getPath());
+                    } else {
+                        storageStrategy.deleteCloudStackVolume(copiedVolume);
+                    }
                 } catch (Exception cleanupException) {
                     logger.warn("copyAsync: Failed to clean up copied ONTAP volume for [{}]: {}",
                             destData != null ? destData.getId() : null, cleanupException.getMessage());
@@ -1199,10 +1206,17 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
         if (srcData == null || destData == null || srcData.getDataStore() == null || destData.getDataStore() == null) {
             return false;
         }
-        return isSnapshotToTemporaryVolumeCopy(srcData, destData) || isCompatibleIscsiOfflineCopy(srcData, destData);
+        return isSnapshotToTemporaryVolumeCopy(srcData, destData) || isCompatibleOfflineVolumeCopy(srcData, destData);
     }
 
-    private boolean isCompatibleIscsiOfflineCopy(DataObject srcData, DataObject destData) {
+    /** Offline migration between two ONTAP pools of the same type and protocol on one SVM, copied on the array. */
+    private boolean isCompatibleOfflineVolumeCopy(DataObject srcData, DataObject destData) {
+        return isCompatibleOfflineCopy(srcData, destData, Storage.StoragePoolType.OntapiSCSI, ProtocolType.ISCSI)
+                || isCompatibleOfflineCopy(srcData, destData, Storage.StoragePoolType.NetworkFilesystem, ProtocolType.NFS3);
+    }
+
+    private boolean isCompatibleOfflineCopy(DataObject srcData, DataObject destData,
+                                            Storage.StoragePoolType poolType, ProtocolType protocol) {
         if (!(srcData instanceof VolumeInfo) || !(destData instanceof VolumeInfo)) {
             return false;
         }
@@ -1220,20 +1234,21 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
                 || srcStoragePool.getId() == destStoragePool.getId()
                 || !DataStoreProvider.ONTAP_PLUGIN_NAME.equals(srcStoragePool.getStorageProviderName())
                 || !DataStoreProvider.ONTAP_PLUGIN_NAME.equals(destStoragePool.getStorageProviderName())
-                || srcStoragePool.getPoolType() != Storage.StoragePoolType.OntapiSCSI
-                || destStoragePool.getPoolType() != Storage.StoragePoolType.OntapiSCSI) {
+                || srcStoragePool.getPoolType() != poolType
+                || destStoragePool.getPoolType() != poolType) {
             return false;
         }
 
         Map<String, String> srcDetails = storagePoolDetailsDao.listDetailsKeyPairs(srcStoragePool.getId());
         Map<String, String> destDetails = storagePoolDetailsDao.listDetailsKeyPairs(destStoragePool.getId());
-        return areCompatibleIscsiCopyPools(srcDetails, destDetails);
+        return areCompatibleCopyPools(srcDetails, destDetails, protocol);
     }
 
-    private boolean areCompatibleIscsiCopyPools(Map<String, String> srcDetails, Map<String, String> destDetails) {
-        // This check is narrower than the core migration rule because canCopy already requires two ONTAP iSCSI pools.
+    private boolean areCompatibleCopyPools(Map<String, String> srcDetails, Map<String, String> destDetails, ProtocolType protocol) {
+        // This check is narrower than the core migration rule because canCopy already requires two ONTAP pools of one type.
         if (srcDetails == null || destDetails == null
-                || !isIscsi(srcDetails) || !isIscsi(destDetails)
+                || !protocol.name().equalsIgnoreCase(srcDetails.get(OntapStorageConstants.PROTOCOL))
+                || !protocol.name().equalsIgnoreCase(destDetails.get(OntapStorageConstants.PROTOCOL))
                 || !StringUtils.equals(srcDetails.get(OntapStorageConstants.STORAGE_IP),
                         destDetails.get(OntapStorageConstants.STORAGE_IP))) {
             return false;
@@ -1265,6 +1280,9 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             destVolumeVO.setFolder(copiedLun.getUuid());
             destVolumeVO.set_iScsiName(null);
             copiedPath = copiedLun.getName();
+        } else if (copiedVolume.getFile() != null && StringUtils.isNotBlank(copiedVolume.getFile().getPath())) {
+            // NFS: the qcow2 file keeps the destination volume uuid as its name, which is the volume path.
+            copiedPath = copiedVolume.getFile().getPath();
         }
         destVolumeVO.setPath(copiedPath);
         volumeDao.update(destVolumeVO.getId(), destVolumeVO);
@@ -1527,11 +1545,7 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
                     }
                 } else if (ProtocolType.NFS3.name().equalsIgnoreCase(details.get(OntapStorageConstants.PROTOCOL))) {
                     if (shouldConnectHostForMigration(volumeVO)) {
-                        updateNfsExportPolicyForHost(storagePool, host, details, AccessGroup.HostRuleAction.ADD);
-                        if (!storageManager.connectHostToSharedPool(host, storagePool.getId())) {
-                            throw new CloudRuntimeException(String.format("Failed to connect host [%s] to NFS storage pool [%s]",
-                                    host.getName(), storagePool.getName()));
-                        }
+                        grantMigrationHostAccess(storagePool, volumeVO, host, details);
                     } else {
                         logger.debug("grantAccess: NFS volume [{}] is not migrating, skipping export policy update", volumeVO.getUuid());
                     }
@@ -1819,13 +1833,75 @@ public class OntapPrimaryDatastoreDriver implements PrimaryDataStoreDriver {
             }
             unmapLunFromHost(storageStrategy, svmName, lunName, accessGroupName, host);
         } else if (ProtocolType.NFS3.name().equalsIgnoreCase(details.get(OntapStorageConstants.PROTOCOL))) {
-            if (storagePool.getScope() == ScopeType.CLUSTER
-                    && host.getClusterId() != null
-                    && storagePool.getClusterId() != null
-                    && !host.getClusterId().equals(storagePool.getClusterId())) {
-                updateNfsExportPolicyForHost(storagePool, host, details, AccessGroup.HostRuleAction.REMOVE);
+            if (isOutOfScopeHost(storagePool, host)) {
+                releaseHostAccess(storagePool, volumeVO.getId(), host, details);
             }
         }
+    }
+
+    /** True when the host is outside the cluster of a cluster-scoped pool. Only such hosts get a lease. */
+    private boolean isOutOfScopeHost(StoragePoolVO storagePool, Host host) {
+        return storagePool.getScope() == ScopeType.CLUSTER
+                && host.getClusterId() != null
+                && storagePool.getClusterId() != null
+                && !host.getClusterId().equals(storagePool.getClusterId());
+    }
+
+    private OntapHostAccessLeases hostAccessLeases() {
+        return new OntapHostAccessLeases(volumeDetailsDao, volumeDao);
+    }
+
+    /**
+     * Gives the host access to an NFS pool for a migration (CSTACKEX-401). Volumes copied through the same
+     * host share one export rule, so each takes a lease first. The lease and the rule are written under the
+     * pool lock. The host is connected outside the lock because that calls the agent. A failure rolls the
+     * lease back.
+     */
+    private void grantMigrationHostAccess(StoragePoolVO storagePool, VolumeVO volumeVO, Host host,
+            Map<String, String> details) {
+        try {
+            OntapStorageUtils.runWithPoolAccessLock(storagePool.getId(), () -> {
+                if (isOutOfScopeHost(storagePool, host)) {
+                    hostAccessLeases().acquire(volumeVO.getId(), storagePool.getId(), host.getId());
+                }
+                updateNfsExportPolicyForHost(storagePool, host, details, AccessGroup.HostRuleAction.ADD);
+            });
+            if (!storageManager.connectHostToSharedPool(host, storagePool.getId())) {
+                throw new CloudRuntimeException(String.format("Failed to connect host [%s] to NFS storage pool [%s]",
+                        host.getName(), storagePool.getName()));
+            }
+        } catch (Exception e) {
+            if (isOutOfScopeHost(storagePool, host)) {
+                try {
+                    releaseHostAccess(storagePool, volumeVO.getId(), host, details);
+                } catch (Exception rollbackFailure) {
+                    logger.warn("grantMigrationHostAccess: Failed to roll back the lease of volume [{}] for host [{}]",
+                            volumeVO.getId(), host.getId(), rollbackFailure);
+                }
+            }
+            if (e instanceof CloudRuntimeException) {
+                throw (CloudRuntimeException) e;
+            }
+            throw new CloudRuntimeException(e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Releases the volume's lease for this pool and host. The export rule stays while another valid lease
+     * exists for the same pool and host, and is removed when none is left.
+     */
+    private void releaseHostAccess(StoragePoolVO storagePool, long volumeId, Host host,
+            Map<String, String> details) {
+        OntapStorageUtils.runWithPoolAccessLock(storagePool.getId(), () -> {
+            OntapHostAccessLeases leases = hostAccessLeases();
+            leases.release(volumeId, storagePool.getId(), host.getId());
+            if (leases.hasValidLease(storagePool.getId(), host.getId())) {
+                logger.debug("releaseHostAccess: Host [{}] is still leased on pool [{}], keeping its export rule",
+                        host.getId(), storagePool.getId());
+                return;
+            }
+            updateNfsExportPolicyForHost(storagePool, host, details, AccessGroup.HostRuleAction.REMOVE);
+        });
     }
 
     /**

@@ -46,6 +46,7 @@ import org.apache.cloudstack.storage.feign.client.SnapshotFeignClient;
 import org.apache.cloudstack.storage.feign.model.ExportPolicy;
 import org.apache.cloudstack.storage.feign.model.ExportRule;
 import org.apache.cloudstack.storage.feign.model.FileCloneRequest;
+import org.apache.cloudstack.storage.feign.model.FileCopyRequest;
 import org.apache.cloudstack.storage.feign.model.FileInfo;
 import org.apache.cloudstack.storage.feign.model.Job;
 import org.apache.cloudstack.storage.feign.model.OntapStorage;
@@ -238,10 +239,111 @@ public class UnifiedNASStrategyTest {
         assertEquals(Storage.ImageFormat.QCOW2, sentTO.getFormat());
     }
 
+    private VolumeInfo copySource() {
+        VolumeInfo src = mock(VolumeInfo.class);
+        when(src.getPoolId()).thenReturn(1L);
+        when(src.getPath()).thenReturn("src-file-uuid");
+        when(src.getUuid()).thenReturn("src-volume-uuid");
+        Map<String, String> srcDetails = new HashMap<>();
+        srcDetails.put(OntapStorageConstants.SVM_NAME, "svm1");
+        srcDetails.put(OntapStorageConstants.VOLUME_NAME, "src-flexvol");
+        srcDetails.put(OntapStorageConstants.VOLUME_UUID, "src-flexvol-uuid");
+        when(storagePoolDetailsDao.listDetailsKeyPairs(1L)).thenReturn(srcDetails);
+        return src;
+    }
+
+    private VolumeInfo copyDestination() {
+        VolumeInfo dest = mock(VolumeInfo.class);
+        when(dest.getUuid()).thenReturn("dest-volume-uuid");
+        return dest;
+    }
+
+    private Map<String, String> copyDestinationDetails() {
+        Map<String, String> destDetails = new HashMap<>();
+        destDetails.put(OntapStorageConstants.SVM_NAME, "svm1");
+        destDetails.put(OntapStorageConstants.VOLUME_NAME, "dest-flexvol");
+        destDetails.put(OntapStorageConstants.VOLUME_UUID, "dest-flexvol-uuid");
+        return destDetails;
+    }
+
+    private StoragePoolVO copyDestinationPool() {
+        StoragePoolVO destPool = mock(StoragePoolVO.class);
+        when(destPool.getId()).thenReturn(2L);
+        return destPool;
+    }
+
     @Test
-    public void testCopyCloudStackVolume_NotSupported() {
-        assertThrows(UnsupportedOperationException.class, () -> strategy.copyCloudStackVolume(mock(VolumeInfo.class),
-                mock(VolumeInfo.class), mock(StoragePoolVO.class), Map.of(), 0));
+    public void testCopyCloudStackVolume_CopiesFileOnArrayBetweenFlexVols() {
+        when(nasFeignClient.copyFile(anyString(), any(FileCopyRequest.class))).thenReturn(jobResponse());
+        when(jobFeignClient.getJobByUUID(anyString(), eq("job-1"))).thenReturn(job(OntapStorageConstants.JOB_SUCCESS, "ok"));
+
+        CloudStackVolume result = strategy.copyCloudStackVolume(copySource(), copyDestination(),
+                copyDestinationPool(), copyDestinationDetails(), 60);
+
+        assertEquals("dest-volume-uuid", result.getFile().getPath());
+        assertEquals("dest-flexvol-uuid", result.getFlexVolumeUuid());
+        assertEquals("2", result.getDatastoreId());
+        ArgumentCaptor<FileCopyRequest> captor = ArgumentCaptor.forClass(FileCopyRequest.class);
+        verify(nasFeignClient).copyFile(anyString(), captor.capture());
+        FileCopyRequest.FileToCopy file = captor.getValue().getFilesToCopy().get(0);
+        assertEquals("src-file-uuid", file.getSource().getPath());
+        assertEquals("src-flexvol-uuid", file.getSource().getVolume().getUuid());
+        assertEquals("src-flexvol", file.getSource().getVolume().getName());
+        assertEquals("svm1", file.getSource().getSvm().getName());
+        assertEquals("dest-volume-uuid", file.getDestination().getPath());
+        assertEquals("dest-flexvol-uuid", file.getDestination().getVolume().getUuid());
+        verify(nasFeignClient, never()).deleteFile(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    public void testCopyCloudStackVolume_UsesVolumeUuidWhenSourceHasNoPath() {
+        VolumeInfo src = copySource();
+        when(src.getPath()).thenReturn(null);
+        when(nasFeignClient.copyFile(anyString(), any(FileCopyRequest.class))).thenReturn(new JobResponse());
+
+        strategy.copyCloudStackVolume(src, copyDestination(), copyDestinationPool(), copyDestinationDetails(), 60);
+
+        ArgumentCaptor<FileCopyRequest> captor = ArgumentCaptor.forClass(FileCopyRequest.class);
+        verify(nasFeignClient).copyFile(anyString(), captor.capture());
+        assertEquals("src-volume-uuid", captor.getValue().getFilesToCopy().get(0).getSource().getPath());
+    }
+
+    @Test
+    public void testCopyCloudStackVolume_JobFailureDeletesPartialDestinationAndThrows() {
+        when(nasFeignClient.copyFile(anyString(), any(FileCopyRequest.class))).thenReturn(jobResponse());
+        when(jobFeignClient.getJobByUUID(anyString(), eq("job-1"))).thenReturn(job(OntapStorageConstants.JOB_FAILURE, "no space"));
+
+        CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class, () -> strategy.copyCloudStackVolume(
+                copySource(), copyDestination(), copyDestinationPool(), copyDestinationDetails(), 60));
+
+        assertTrue(thrown.getMessage().contains("no space"), thrown.getMessage());
+        verify(nasFeignClient).deleteFile(anyString(), eq("dest-flexvol-uuid"), eq("dest-volume-uuid"));
+    }
+
+    @Test
+    public void testCopyCloudStackVolume_FeignFailureStillReportsCopyErrorWhenCleanupFails() {
+        FeignException feignException = mock(FeignException.class);
+        when(feignException.status()).thenReturn(500);
+        when(feignException.getMessage()).thenReturn("server error");
+        when(nasFeignClient.copyFile(anyString(), any(FileCopyRequest.class))).thenThrow(feignException);
+        doThrow(feignException).when(nasFeignClient).deleteFile(anyString(), anyString(), anyString());
+
+        CloudRuntimeException thrown = assertThrows(CloudRuntimeException.class, () -> strategy.copyCloudStackVolume(
+                copySource(), copyDestination(), copyDestinationPool(), copyDestinationDetails(), 60));
+
+        assertTrue(thrown.getMessage().startsWith("Failed to copy file"), thrown.getMessage());
+        verify(nasFeignClient).deleteFile(anyString(), eq("dest-flexvol-uuid"), eq("dest-volume-uuid"));
+    }
+
+    @Test
+    public void testCopyCloudStackVolume_MissingFlexVolUuidThrowsWithoutCallingOntap() {
+        Map<String, String> destDetails = copyDestinationDetails();
+        destDetails.remove(OntapStorageConstants.VOLUME_UUID);
+
+        assertThrows(CloudRuntimeException.class, () -> strategy.copyCloudStackVolume(
+                copySource(), copyDestination(), copyDestinationPool(), destDetails, 60));
+
+        verify(nasFeignClient, never()).copyFile(anyString(), any(FileCopyRequest.class));
     }
 
     @Test

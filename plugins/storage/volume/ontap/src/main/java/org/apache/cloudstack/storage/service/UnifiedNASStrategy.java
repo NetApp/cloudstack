@@ -41,6 +41,7 @@ import org.apache.cloudstack.storage.feign.model.CliSnapshotRestoreRequest;
 import org.apache.cloudstack.storage.feign.model.ExportPolicy;
 import org.apache.cloudstack.storage.feign.model.ExportRule;
 import org.apache.cloudstack.storage.feign.model.FileCloneRequest;
+import org.apache.cloudstack.storage.feign.model.FileCopyRequest;
 import org.apache.cloudstack.storage.feign.model.FileInfo;
 import org.apache.cloudstack.storage.feign.model.Job;
 import org.apache.cloudstack.storage.feign.model.Nas;
@@ -231,10 +232,58 @@ public class UnifiedNASStrategy extends NASStrategy {
         }
     }
 
+    /**
+     * Copies the volume's qcow2 file to the destination pool's FlexVolume on the array, so no KVM host
+     * moves the data. Unlike file clone this is a full copy, and the two FlexVolumes can differ. The
+     * destination file is named after the destination volume uuid, which is also the volume path.
+     * The copy is an ONTAP job, polled for up to timeoutSeconds. A failed copy deletes the partial file.
+     */
     @Override
     public CloudStackVolume copyCloudStackVolume(VolumeInfo srcVolumeInfo, VolumeInfo destVolumeInfo,
             StoragePoolVO destStoragePool, Map<String, String> destDetails, int timeoutSeconds) {
-        throw new UnsupportedOperationException("ONTAP NFS3 volume copy is not supported yet");
+        Map<String, String> srcDetails = storagePoolDetailsDao.listDetailsKeyPairs(srcVolumeInfo.getPoolId());
+        String srcFlexVolUuid = srcDetails.get(OntapStorageConstants.VOLUME_UUID);
+        String srcFlexVolName = srcDetails.get(OntapStorageConstants.VOLUME_NAME);
+        String destFlexVolUuid = destDetails.get(OntapStorageConstants.VOLUME_UUID);
+        String destFlexVolName = destDetails.get(OntapStorageConstants.VOLUME_NAME);
+        if (srcFlexVolUuid == null || srcFlexVolUuid.isEmpty() || destFlexVolUuid == null || destFlexVolUuid.isEmpty()) {
+            throw new CloudRuntimeException("Failed to copy file, FlexVolume uuid is missing from pool details");
+        }
+        String srcPath = srcVolumeInfo.getPath() != null && !srcVolumeInfo.getPath().isEmpty()
+                ? srcVolumeInfo.getPath() : srcVolumeInfo.getUuid();
+        String destPath = destVolumeInfo.getUuid();
+
+        logger.info("copyCloudStackVolume: Copying file [{}] in FlexVol [{}] to [{}] in FlexVol [{}]",
+                srcPath, srcFlexVolName, destPath, destFlexVolName);
+        FileCopyRequest request = new FileCopyRequest(
+                new FileCopyRequest.FileEndpoint(srcDetails.get(OntapStorageConstants.SVM_NAME), srcFlexVolUuid, srcFlexVolName, srcPath),
+                new FileCopyRequest.FileEndpoint(destDetails.get(OntapStorageConstants.SVM_NAME), destFlexVolUuid, destFlexVolName, destPath));
+        int pollIntervalMs = OntapStorageConstants.ONTAP_FILE_COPY_JOB_POLL_INTERVAL_MS;
+        int maxRetries = (int) Math.max(1, Math.min(Integer.MAX_VALUE, Math.max(0, timeoutSeconds) * 1000L / pollIntervalMs));
+        try {
+            JobResponse jobResponse = nasFeignClient.copyFile(getAuthHeader(), request);
+            pollJobIfPresent(jobResponse, "copy file [" + srcPath + "] to [" + destPath + "]", maxRetries, pollIntervalMs);
+        } catch (Exception e) {
+            bestEffortDeleteCopiedFile(destFlexVolUuid, destPath);
+            logger.error("copyCloudStackVolume: Failed to copy file [{}] to [{}]: {}", srcPath, destPath, e.getMessage());
+            throw new CloudRuntimeException("Failed to copy file: " + e.getMessage(), e);
+        }
+
+        FileInfo copiedFile = new FileInfo();
+        copiedFile.setPath(destPath);
+        CloudStackVolume copiedVolume = new CloudStackVolume();
+        copiedVolume.setFile(copiedFile);
+        copiedVolume.setFlexVolumeUuid(destFlexVolUuid);
+        copiedVolume.setDatastoreId(String.valueOf(destStoragePool.getId()));
+        return copiedVolume;
+    }
+
+    private void bestEffortDeleteCopiedFile(String flexVolUuid, String filePath) {
+        try {
+            deleteFileByPath(flexVolUuid, filePath);
+        } catch (Exception e) {
+            logger.warn("copyCloudStackVolume: Failed to delete partial destination file [{}]: {}", filePath, e.getMessage());
+        }
     }
 
     /**
@@ -389,6 +438,7 @@ public class UnifiedNASStrategy extends NASStrategy {
         if (accessGroup.getHostsToConnect() == null || accessGroup.getHostsToConnect().isEmpty()) {
             throw new CloudRuntimeException("Invalid accessGroup object - hostsToConnect is null or empty");
         }
+
 
         Map<String, String> details = storagePoolDetailsDao.listDetailsKeyPairs(accessGroup.getStoragePoolId());
         if (details == null || details.isEmpty()) {

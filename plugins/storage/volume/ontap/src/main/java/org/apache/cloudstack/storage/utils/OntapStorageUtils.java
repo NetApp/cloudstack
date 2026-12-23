@@ -35,6 +35,7 @@ import org.springframework.util.Base64Utils;
 import com.cloud.alert.AlertManager;
 import com.cloud.exception.InvalidParameterValueException;
 import com.cloud.utils.StringUtils;
+import com.cloud.utils.db.GlobalLock;
 import com.cloud.utils.exception.CloudRuntimeException;
 
 public class OntapStorageUtils {
@@ -127,6 +128,32 @@ public class OntapStorageUtils {
             igroupName = igroupName.substring(0, OntapStorageConstants.IGROUP_NAME_MAX_LENGTH);
         }
         return igroupName;
+    }
+
+    /**
+     * Runs the body while holding a lock for one storage pool (CSTACKEX-401).
+     *
+     * Migrations that copy through the same host share one NFS export rule. Taking a lease and adding
+     * the rule, and releasing a lease and removing the rule, must not interleave, or the rule can be
+     * removed while another copy is still running. The lock is a database named lock, so it also works
+     * across management servers. A caller that waits too long gets a CloudRuntimeException.
+     */
+    public static void runWithPoolAccessLock(long poolId, Runnable body) {
+        GlobalLock lock = GlobalLock.getInternLock(OntapStorageConstants.POOL_ACCESS_LOCK_PREFIX + poolId);
+        try {
+            if (!lock.lock(OntapStorageConstants.POOL_ACCESS_LOCK_TIMEOUT_SECONDS)) {
+                throw new CloudRuntimeException(String.format(
+                        "Timed out after %d seconds waiting for the access lock of storage pool %d",
+                        OntapStorageConstants.POOL_ACCESS_LOCK_TIMEOUT_SECONDS, poolId));
+            }
+            try {
+                body.run();
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            lock.releaseRef();
+        }
     }
 
     public static String generateExportPolicyName(String svmName, String volumeName){
